@@ -5,7 +5,7 @@ mod owner;
 mod policy;
 
 pub use observations::{SourceCursor, SourceObservation, SourcePage, SourcePageResult};
-pub(crate) use owner::QueueOwner;
+pub(crate) use owner::{QueueOwner, WorkerOwner};
 pub use policy::{DispatchGuard, bind_legacy_evidence};
 
 use antiburn_cloud_capture::{
@@ -273,6 +273,10 @@ impl Queue {
                          spool_released INTEGER NOT NULL DEFAULT 0,
                          UNIQUE (issuer, resource, account_id, destination_id, source_id, activity_key)
                      ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_manifest_dispatch (
+                         capture_id TEXT PRIMARY KEY NOT NULL,
+                         started INTEGER NOT NULL
+                     ) STRICT;
                      DROP INDEX IF EXISTS sync_delivery_ready;
                      CREATE INDEX IF NOT EXISTS sync_export_ready
                      ON sync_deliveries (ready_at_ms)
@@ -283,7 +287,12 @@ impl Queue {
                        AND spool_released = 0;
                      CREATE INDEX IF NOT EXISTS sync_outstanding
                      ON sync_deliveries (issuer, resource, account_id, source_id)
-                     WHERE state IN ('selected', 'frozen');",
+                     WHERE state IN ('selected', 'frozen');
+                     CREATE INDEX IF NOT EXISTS sync_accepted_activity
+                     ON sync_deliveries (
+                         issuer, resource, account_id, destination_id, source_id,
+                         json_extract(CAST(selection AS TEXT), '$.activity_key')
+                     ) WHERE state = 'accepted';",
                 )?;
                 policy::migrate(connection).map_err(|_| QueueError::Unavailable)?;
                 observations::migrate(connection)?;
@@ -512,8 +521,14 @@ impl Queue {
 
     /// Select the newest ready delivery across all workspaces. The worker
     /// excludes its current claims and holds one spool owner lock.
-    pub(crate) async fn next(&self, lane: Lane, active: [String; 3]) -> Result<Option<Work>> {
+    pub(crate) async fn next(
+        &self,
+        lane: Lane,
+        active: [String; 3],
+        owner: WorkerOwner,
+    ) -> Result<Option<Work>> {
         self.run(move |connection| {
+            owner.check()?;
             let states = match lane {
                 Lane::Export => "state = 'selected'",
                 Lane::Transfer => "state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')",
@@ -551,13 +566,19 @@ impl Queue {
         &self,
         delivery: &Delivery,
         reconcile: bool,
+        owner: &WorkerOwner,
     ) -> Result<()> {
-        expect_one(open(&self.path)?.execute(
+        let mut connection = open(&self.path)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        owner.check()?;
+        expect_one(tx.execute(
             "UPDATE sync_deliveries SET export_started = 1
              WHERE capture_id = ?1 AND selection = ?2
                AND ((?3 AND state IN ('revoked', 'recovery_required')) OR (NOT ?3 AND state = 'selected'))",
             params![delivery.identity.capture_id, delivery.encode()?, reconcile],
-        )?)
+        )?)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) async fn save_entry(
@@ -565,6 +586,7 @@ impl Queue {
         entry: QueueEntry,
         delay: Duration,
         failed: bool,
+        owner: WorkerOwner,
     ) -> Result<()> {
         let progress = entry.progress().map_err(|_| QueueError::InvalidState)?;
         let (state, receipt) = match entry.state {
@@ -590,7 +612,18 @@ impl Queue {
             .upload_attempt
             .map(|attempt| unix_ms(attempt.expires_at));
         self.run(move |connection| {
-            let updated = connection.execute(
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            owner.check()?;
+            let id = &entry.identity.capture_id;
+            if state == DeliveryState::Frozen && !progress.negotiated {
+                tx.execute(
+                    "INSERT INTO sync_manifest_dispatch (capture_id, started)
+                     SELECT capture_id, 0 FROM sync_deliveries WHERE capture_id = ?1 AND state = 'selected'
+                     ON CONFLICT (capture_id) DO NOTHING",
+                    [id],
+                )?;
+            }
+            let updated = tx.execute(
                 "UPDATE sync_deliveries
                  SET state = CASE WHEN state IN ('revoked', 'recovery_required')
                                     AND ?2 != 'accepted' THEN state ELSE ?2 END,
@@ -599,7 +632,7 @@ impl Queue {
                      failures = CASE WHEN ?9 THEN min(failures + 1, 20) ELSE 0 END
                  WHERE capture_id = ?1 AND state IN ('selected', 'frozen', 'revoked', 'recovery_required')",
                 params![
-                    entry.identity.capture_id,
+                     id,
                     state.as_str(),
                     receipt,
                     progress
@@ -612,44 +645,121 @@ impl Queue {
                     failed,
                 ],
             )?;
-            expect_one(updated)
+            expect_one(updated)?;
+            if state == DeliveryState::Accepted {
+                // A later approval may have selected this activity while this
+                // original ID was still reconciling. Keep the old receipt and
+                // reconcile any replacement under that replacement's ID.
+                tx.execute(
+                    "UPDATE sync_deliveries SET state = 'revoked', ready_at_ms = 0,
+                         activity_key = char(0) || capture_id
+                     WHERE capture_id != ?1 AND state IN ('selected', 'frozen')
+                         AND (issuer, resource, account_id, destination_id, source_id, activity_key) = (
+                             SELECT issuer, resource, account_id, destination_id, source_id,
+                                 json_extract(CAST(selection AS TEXT), '$.activity_key')
+                             FROM sync_deliveries WHERE capture_id = ?1
+                         )",
+                    [id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
         })
         .await
     }
 
-    pub(crate) async fn defer(&self, capture_id: &str, delay: Duration) -> Result<()> {
+    /// Record possible manifest delivery before calling the transport. A lost
+    /// reply never proves the server has no plan.
+    pub(crate) fn mark_manifest_dispatch(
+        &self,
+        delivery: &Delivery,
+        owner: &WorkerOwner,
+    ) -> Result<()> {
+        let mut connection = open(&self.path)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        owner.check()?;
+        expect_one(tx.execute(
+            "INSERT INTO sync_manifest_dispatch (capture_id, started)
+             SELECT capture_id, 1 FROM sync_deliveries WHERE capture_id = ?1 AND state = 'frozen'
+             ON CONFLICT (capture_id) DO UPDATE SET started = 1",
+            [&delivery.identity.capture_id],
+        )?)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// True only for a new frozen capture with durable proof of no dispatch.
+    /// An older row with no marker remains uncertain.
+    pub(crate) fn manifest_never_dispatched(
+        &self,
+        delivery: &Delivery,
+        owner: &WorkerOwner,
+    ) -> Result<bool> {
+        owner.check()?;
+        open(&self.path)?
+            .query_row(
+                "SELECT EXISTS (
+                 SELECT 1 FROM sync_manifest_dispatch WHERE capture_id = ?1 AND started = 0
+             )",
+                [&delivery.identity.capture_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn defer(
+        &self,
+        capture_id: &str,
+        delay: Duration,
+        owner: WorkerOwner,
+    ) -> Result<()> {
         let capture_id = capture_id.to_owned();
         self.run(move |connection| {
-            expect_one(connection.execute(
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            owner.check()?;
+            expect_one(tx.execute(
                 "UPDATE sync_deliveries
                  SET ready_at_ms = ?2, failures = min(failures + 1, 20) WHERE capture_id = ?1",
                 params![capture_id, due_at(delay)],
-            )?)
+            )?)?;
+            tx.commit()?;
+            Ok(())
         })
         .await
     }
 
-    pub(crate) async fn release(&self, capture_id: &str) -> Result<()> {
+    pub(crate) async fn release(&self, capture_id: &str, owner: WorkerOwner) -> Result<()> {
         self.update(
             capture_id,
+            owner,
             "UPDATE sync_deliveries SET spool_released = 1
              WHERE capture_id = ?1 AND state IN ('accepted', 'cancelled')",
         )
         .await
     }
 
-    pub(crate) async fn confirm_cancelled(&self, capture_id: &str) -> Result<()> {
+    pub(crate) async fn confirm_cancelled(
+        &self,
+        capture_id: &str,
+        owner: WorkerOwner,
+    ) -> Result<()> {
         self.update(
             capture_id,
+            owner,
             "UPDATE sync_deliveries SET state = 'cancelled', ready_at_ms = 0
              WHERE capture_id = ?1 AND state IN ('revoked', 'recovery_required')",
         )
         .await
     }
 
-    pub(crate) async fn require_recovery(&self, capture_id: &str) -> Result<()> {
+    pub(crate) async fn require_recovery(
+        &self,
+        capture_id: &str,
+        owner: WorkerOwner,
+    ) -> Result<()> {
         self.update(
             capture_id,
+            owner,
             "UPDATE sync_deliveries
              SET state = CASE WHEN state = 'revoked' THEN state ELSE 'recovery_required' END,
                  ready_at_ms = 0
@@ -658,10 +768,21 @@ impl Queue {
         .await
     }
 
-    async fn update(&self, capture_id: &str, statement: &'static str) -> Result<()> {
+    async fn update(
+        &self,
+        capture_id: &str,
+        owner: WorkerOwner,
+        statement: &'static str,
+    ) -> Result<()> {
         let capture_id = capture_id.to_owned();
-        self.run(move |connection| expect_one(connection.execute(statement, [capture_id])?))
-            .await
+        self.run(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            owner.check()?;
+            expect_one(tx.execute(statement, [capture_id])?)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     async fn run<T: Send + 'static, E: From<QueueError> + Send + 'static>(
@@ -700,7 +821,7 @@ fn expect_one(rows: usize) -> Result<()> {
     Ok(())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     unix_ms(SystemTime::now())
 }
 
