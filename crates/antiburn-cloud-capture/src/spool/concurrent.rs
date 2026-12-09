@@ -32,6 +32,29 @@ impl ConcurrentSpool {
         self.spool.root.physical_identity()
     }
 
+    /// Return the published or staged IDs to check for recovery when the entry
+    /// quota is full. Other names still count against the quota. Run on a
+    /// blocking worker when the export lane is free.
+    pub fn full_entry_ids(&self) -> Result<Option<Vec<String>>> {
+        let names = self.spool.directories()?;
+        if names.len() < self.spool.limits.queue_entries {
+            return Ok(None);
+        }
+        Ok(Some(
+            names
+                .iter()
+                .filter_map(|name| {
+                    let name = name.to_str()?;
+                    let id = name
+                        .strip_prefix(".new-")
+                        .or_else(|| name.strip_prefix(".delete-"))
+                        .unwrap_or(name);
+                    safe_id(id).then(|| id.to_owned())
+                })
+                .collect(),
+        ))
+    }
+
     /// Claim one source export. Release the claim before trying another.
     pub fn claim_export(&self, identity: CaptureIdentity) -> Result<SpoolClaim> {
         self.claim(identity, true)
@@ -234,6 +257,16 @@ impl SpoolClaim {
     /// Advance one saved capture under the same immutable reservation and plan.
     pub fn resume_step(&mut self, transport: &mut impl Transport) -> Result<ResumeStep> {
         self.spool.resume_step(&self.identity, transport)
+    }
+
+    /// Advance the saved capture and check status before any finalization
+    /// replay. The caller owns the replay schedule and budget.
+    pub fn resume_step_without_finalization_replay(
+        &mut self,
+        transport: &mut impl Transport,
+    ) -> Result<ResumeStep> {
+        self.spool
+            .resume_step_without_finalization_replay(&self.identity, transport)
     }
 
     /// Recheck a saved finalization under the same reservation and plan.

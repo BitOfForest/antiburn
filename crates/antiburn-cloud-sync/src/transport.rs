@@ -19,11 +19,13 @@ use std::{
     pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
     runtime::Handle,
+    sync::watch,
+    time::Instant,
 };
 use tokio_util::io::ReaderStream;
 
@@ -31,6 +33,8 @@ mod signed;
 
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const PUT_STALL: Duration = Duration::from_secs(15);
+const PUT_BUDGET_BYTES_PER_SECOND: u64 = 128 * 1024;
 const MAX_CAPTURE_BYTES: u64 = 1_000_000_000;
 
 /// Host authorization purpose. Object storage never receives an API bearer.
@@ -357,7 +361,7 @@ impl HttpTransport {
                 recovery,
             )?;
         }
-        let response = self.send(request, fence.as_ref(), check_spool)?;
+        let response = self.send(request, fence.as_ref(), check_spool, None)?;
         let response = self.runtime.block_on(read_api(response, route))?;
         self.dispatch.check_owner()?;
         Ok(response)
@@ -370,16 +374,21 @@ impl HttpTransport {
         request: RequestBuilder,
         fence: &dyn RequestFence,
         check_spool: &dyn Fn() -> Result<(), E>,
+        put: Option<(Instant, watch::Receiver<Instant>)>,
     ) -> Result<Response, E> {
         self.runtime.block_on(async {
             let mut response = pin!(async move { request.send().await });
             let mut started = false;
-            poll_fn(|context| {
+            let absolute_deadline = put.as_ref().map(|(deadline, _)| *deadline);
+            let network = poll_fn(|context| {
                 let progress = if started {
                     response.as_mut().poll(context)
                 } else {
                     match self.dispatch.admit(&self.delivery, || {
                         check_spool()?;
+                        if absolute_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                            return Err(TransportError::Offline.into());
+                        }
                         Ok(poll_admitted(fence, || response.as_mut().poll(context))?)
                     }) {
                         Ok(progress) => {
@@ -390,8 +399,15 @@ impl HttpTransport {
                     }
                 };
                 progress.map(|response| response.map_err(|_| TransportError::Offline.into()))
-            })
-            .await
+            });
+            if let Some((deadline, updates)) = put {
+                tokio::select! {
+                    result = network => result,
+                    _ = wait_for_put_timeout(deadline, updates) => Err(TransportError::Offline.into()),
+                }
+            } else {
+                network.await
+            }
         })
     }
 
@@ -555,16 +571,28 @@ impl HttpTransport {
             return Err(TransportError::Offline.into());
         }
         let (url, headers) = signed::request(part, chunk, self.resource.scheme() == "http")?;
+        let expires_at = signed::expires_at(&url)?
+            .into_iter()
+            .chain(
+                self.known_attempt
+                    .as_ref()
+                    .map(|attempt| attempt.expires_at),
+            )
+            .min();
         let RequestAuthorization { fence, .. } = self.authorize(Operation::Put)?;
         self.authority.authorize_upload_target(
             &self.delivery,
             &url.origin().ascii_serialization(),
             url.path(),
         )?;
+        let budget = put_budget(chunk.compressed_bytes, expires_at, SystemTime::now())?;
+        let start = Instant::now();
+        let (progress, updates) = watch::channel(start);
         let stream = ReaderStream::with_capacity(
             FencedReader {
                 reader,
                 fence: fence.clone(),
+                progress,
             },
             64 * 1024,
         );
@@ -572,8 +600,14 @@ impl HttpTransport {
             .client
             .request(Method::PUT, url)
             .headers(headers)
+            .timeout(budget)
             .body(reqwest::Body::wrap_stream(stream));
-        let response = self.send(request, fence.as_ref(), check_spool)?;
+        let response = self.send(
+            request,
+            fence.as_ref(),
+            check_spool,
+            Some((start + budget, updates)),
+        )?;
         self.dispatch.check_owner()?;
         if !response.status().is_success() {
             return Err(TransportError::Offline.into());
@@ -827,6 +861,7 @@ fn poll_admitted<T>(
 struct FencedReader<R> {
     reader: R,
     fence: Arc<dyn RequestFence>,
+    progress: watch::Sender<Instant>,
 }
 
 impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
@@ -835,12 +870,55 @@ impl<R: AsyncRead + Unpin> AsyncRead for FencedReader<R> {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let Self { reader, fence } = self.get_mut();
+        let Self {
+            reader,
+            fence,
+            progress,
+        } = self.get_mut();
+        let previous = buffer.filled().len();
         match poll_admitted(fence.as_ref(), || {
             Pin::new(reader).poll_read(context, buffer)
         }) {
-            Ok(progress) => progress,
+            Ok(read) => {
+                if buffer.filled().len() > previous {
+                    progress.send_replace(Instant::now());
+                }
+                read
+            }
             Err(_) => Poll::Ready(Err(io::ErrorKind::PermissionDenied.into())),
+        }
+    }
+}
+
+fn put_budget(
+    bytes: u64,
+    expiry: Option<SystemTime>,
+    now: SystemTime,
+) -> Result<Duration, TransportError> {
+    let budget = TIMEOUT + Duration::from_secs(bytes.div_ceil(PUT_BUDGET_BYTES_PER_SECOND));
+    let Some(expiry) = expiry else {
+        return Ok(budget);
+    };
+    let remaining = expiry
+        .duration_since(now)
+        .map_err(|_| TransportError::Offline)?;
+    if remaining.is_zero() {
+        return Err(TransportError::Offline);
+    }
+    Ok(budget.min(remaining))
+}
+
+/// Body reads indicate transport progress only. Cloud status confirms bytes.
+async fn wait_for_put_timeout(deadline: Instant, mut progress: watch::Receiver<Instant>) {
+    loop {
+        let stall = *progress.borrow_and_update() + PUT_STALL;
+        match tokio::time::timeout_at(deadline.min(stall), progress.changed()).await {
+            Ok(Ok(())) if Instant::now() < deadline => {}
+            Ok(Err(_)) => {
+                tokio::time::sleep_until(deadline.min(stall)).await;
+                return;
+            }
+            _ => return,
         }
     }
 }
@@ -995,6 +1073,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn puts_use_the_earliest_fixed_deadline() {
+        let url =
+            Url::parse("https://example.test/part?X-Amz-Date=20261209T120000Z&X-Amz-Expires=65")
+                .unwrap();
+        let expiry = signed::expires_at(&url).unwrap().unwrap();
+        let start = expiry - Duration::from_secs(65);
+        let bytes = 8 * 1024 * 1024;
+        let budget = put_budget(bytes, None, start).unwrap();
+        assert_eq!(budget, Duration::from_secs(79));
+        assert_eq!(
+            put_budget(bytes, Some(expiry), start),
+            Ok(Duration::from_secs(65))
+        );
+        assert_eq!(
+            put_budget(bytes, Some(expiry), expiry),
+            Err(TransportError::Offline)
+        );
+
+        let duplicate = Url::parse(
+            "https://example.test/part?X-Amz-Date=20261209T120000Z&X-Amz-Expires=65&X-Amz-Expires=90",
+        ).unwrap();
+        assert_eq!(
+            signed::expires_at(&duplicate),
+            Err(TransportError::Rejected)
+        );
+    }
+
     #[tokio::test]
     async fn put_reader_rechecks_account_access_after_pending() {
         let fence = Arc::new(AccountFence(Mutex::new(true)));
@@ -1002,6 +1108,7 @@ mod tests {
         let mut reader = FencedReader {
             reader,
             fence: fence.clone(),
+            progress: watch::channel(Instant::now()).0,
         };
         let mut byte = [0];
         writer.write_all(&[1]).await.unwrap();
