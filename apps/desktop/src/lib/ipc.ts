@@ -872,11 +872,6 @@ export async function refreshRepositories(): Promise<RepositoryItemPayload[]> {
   return invoke<RepositoryItemPayload[]>("refresh_repositories")
 }
 
-export async function listSessionFolders(): Promise<RepositoryItemPayload[]> {
-  if (!hasShell()) return []
-  return (await invoke<RepositoryItemPayload[]>("list_session_folders")) ?? []
-}
-
 /** Open the project directory through the native file manager. */
 export type ProjectFolderTarget =
   | { kind: "session"; environmentKey: string; agent: string; sessionId: string }

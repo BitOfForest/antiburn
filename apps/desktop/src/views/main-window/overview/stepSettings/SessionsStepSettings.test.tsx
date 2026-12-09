@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { emptyCloudSnapshot } from "../../../../lib/cloud"
 import { DEFAULT_SETTINGS } from "../../../../lib/ipc"
 import { SessionsStepSettings } from "./SessionsStepSettings"
-import { localToolsStatus } from "../../../../onboarding/__tests__/cloudProjectFixtures"
+import { localToolsStatus } from "../../../../onboarding/__tests__/cloudAccountFixture"
 
 /**
  * The Sessions step owns the activity window, monitoring, scanning, and retention.
@@ -61,7 +61,6 @@ function mockCommands(overrides: Record<string, unknown> = {}) {
       case "app_info":
         return Promise.resolve(INFO)
       case "list_scan_roots":
-      case "list_session_folders":
       case "list_repositories":
       case "refresh_repositories":
         return Promise.resolve([])
@@ -241,7 +240,6 @@ describe("SessionsStepSettings monitoring", () => {
         case "app_info":
           return Promise.resolve(INFO)
         case "list_scan_roots":
-        case "list_session_folders":
         case "list_repositories":
           return Promise.resolve([])
         case "get_folder_permissions":
@@ -304,7 +302,9 @@ describe("SessionsStepSettings Cloud preference", () => {
     expect(screen.queryByText(/Saved preference only/)).not.toBeInTheDocument()
     fireEvent.click(learnMore)
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cloud_begin"))
-    expect(invoke.mock.calls.some(([command]) => command === "cloud_enable_sync")).toBe(false)
+    expect(invoke.mock.calls.some(([command]) => command === "cloud_folder_sync_save")).toBe(
+      false,
+    )
     expect(invoke.mock.calls.some(([command]) => command === "set_settings")).toBe(false)
   })
 
