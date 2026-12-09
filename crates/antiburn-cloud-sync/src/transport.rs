@@ -617,12 +617,12 @@ impl HttpTransport {
             }
             result => result?,
         };
-        let previous_attempt = self.known_attempt.clone();
-        let reported_attempt = response.attempt.clone();
-        let part = self.decode(response)?;
-        if previous_attempt != self.known_attempt || reported_attempt != self.known_attempt {
+        // Cloud can omit attempt headers on the signed part grant. A grant
+        // cannot replace the attempt that the worker checked through status.
+        if response.attempt.is_some() && response.attempt != self.known_attempt {
             return Err(TransportError::Offline.into());
         }
+        let part = self.decode(response)?;
         let (url, headers) = signed::request(part, chunk, self.resource.scheme() == "http")?;
         let expires_at = signed::expires_at(&url)?
             .into_iter()
