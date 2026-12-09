@@ -26,6 +26,7 @@ struct Directory {
     folder: Folder,
     entries: DirectoryEntries,
     depth: usize,
+    complete: bool,
 }
 
 /// Own one bounded walk. Retain open directory iterators only along the
@@ -124,6 +125,7 @@ impl Walk {
         let mut page = FolderPage {
             folders: Vec::new(),
             suggestion_ids: Vec::new(),
+            checked_parents: Vec::new(),
             status: CatalogStatus::More,
         };
         for _ in 0..page_visits {
@@ -158,6 +160,9 @@ impl Walk {
     fn visit(&mut self, policy: &AccessPolicy, page: &mut FolderPage, deadline: Instant) {
         if let Some(dir) = self.directories.last_mut() {
             let Some(entry) = dir.entries.next() else {
+                if dir.complete {
+                    page.checked_parents.push(dir.folder.path.clone());
+                }
                 self.directories.pop();
                 return;
             };
@@ -165,18 +170,41 @@ impl Walk {
             let depth = dir.depth;
             let Ok((path, kind)) = entry else {
                 self.gaps = true;
+                dir.complete = false;
                 return;
             };
-            if skip_child(&path, policy.home.as_deref())
-                || !matches!(kind.verified(policy, &path), Ok(EntryKind::Directory))
-            {
+            if skip_child(&path, policy.home.as_deref()) {
                 return;
             }
-            let Some((child, entries)) = self.inspect(policy, &path) else {
-                return;
+            match kind.verified(policy, &path) {
+                Ok(EntryKind::Directory) => {}
+                Err(FolderAccess::Denied | FolderAccess::Unavailable) => {
+                    self.gaps = true;
+                    dir.complete = false;
+                    return;
+                }
+                _ => return,
+            }
+            let (child, entries) = match policy.inspect_directory(&path) {
+                Ok(result) => result,
+                Err(FolderAccess::Denied | FolderAccess::Unavailable) => {
+                    self.gaps = true;
+                    dir.complete = false;
+                    return;
+                }
+                Err(_) => return,
             };
-            if is_checkout(policy, &child) && Instant::now() < deadline {
-                self.publish(policy, parent, child.clone(), page, deadline);
+            let checkout = is_checkout(policy, &child);
+            if Instant::now() >= deadline {
+                self.gaps = true;
+                dir.complete = false;
+                return;
+            }
+            if checkout && !self.publish(policy, parent, child.clone(), page, deadline) {
+                self.directories
+                    .last_mut()
+                    .expect("current directory")
+                    .complete = false;
             }
             if depth > 1 {
                 self.descend(child, entries, depth - 1);
@@ -184,10 +212,18 @@ impl Walk {
         } else if let Some(seed) = self.seeds.pop_front() {
             match seed {
                 Seed::Container(path, depth) => {
-                    if is_candidate(&path, policy.home.as_deref())
-                        && let Some((folder, entries)) = self.inspect(policy, &path)
-                    {
-                        self.descend(folder, entries, depth);
+                    if is_candidate(&path, policy.home.as_deref()) {
+                        match self.inspect(policy, &path) {
+                            Ok((folder, entries)) => self.descend(folder, entries, depth),
+                            Err(
+                                FolderAccess::Missing
+                                | FolderAccess::RequiresGrant(_)
+                                | FolderAccess::Unsupported,
+                            ) => {
+                                page.checked_parents.push(path);
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
                 Seed::Recorded(path, remaining) => {
@@ -208,7 +244,7 @@ impl Walk {
         if !is_candidate(path, policy.home.as_deref()) {
             return;
         }
-        let Some((folder, _)) = self.inspect(policy, path) else {
+        let Ok((folder, _)) = self.inspect(policy, path) else {
             return;
         };
         let Some(parent) = folder.path.parent() else {
@@ -217,7 +253,7 @@ impl Walk {
         if folder.has_git_marker {
             if is_candidate(parent, policy.home.as_deref())
                 && is_checkout(policy, &folder)
-                && let Some((parent, entries)) = self.inspect(policy, parent)
+                && let Ok((parent, entries)) = self.inspect(policy, parent)
                 && Instant::now() < deadline
             {
                 self.publish(policy, parent.clone(), folder, page, deadline);
@@ -233,15 +269,15 @@ impl Walk {
         &mut self,
         policy: &AccessPolicy,
         path: &Path,
-    ) -> Option<(Folder, DirectoryEntries)> {
-        match policy.inspect_directory(path) {
-            Ok(result) => Some(result),
-            Err(FolderAccess::Denied | FolderAccess::Unavailable) => {
-                self.gaps = true;
-                None
-            }
-            Err(_) => None,
+    ) -> Result<(Folder, DirectoryEntries), FolderAccess> {
+        let result = policy.inspect_directory(path);
+        if matches!(
+            result,
+            Err(FolderAccess::Denied | FolderAccess::Unavailable)
+        ) {
+            self.gaps = true;
         }
+        result
     }
 
     fn descend(&mut self, folder: Folder, entries: DirectoryEntries, depth: usize) {
@@ -252,6 +288,7 @@ impl Walk {
                 folder,
                 entries,
                 depth,
+                complete: true,
             });
         }
     }
@@ -263,18 +300,18 @@ impl Walk {
         mut child: Folder,
         page: &mut FolderPage,
         deadline: Instant,
-    ) {
+    ) -> bool {
         if !is_candidate(&parent.path, policy.home.as_deref())
             || !policy
                 .inspect_folder(&parent.path)
                 .is_ok_and(|checked| checked.id == parent.id)
         {
             self.gaps = true;
-            return;
+            return false;
         }
         if Instant::now() >= deadline {
             self.gaps = true;
-            return;
+            return false;
         }
         let new_parent = !self.folders.contains_key(&parent.path);
         let new_child = !self.folders.contains_key(&child.path);
@@ -284,7 +321,7 @@ impl Walk {
             || (new_link && self.parents.get(&parent.id) == Some(&MAX_REVIEW_CHILDREN))
         {
             self.limited = true;
-            return;
+            return false;
         }
         if [&parent, &child].iter().any(|folder| {
             self.folders
@@ -292,7 +329,7 @@ impl Walk {
                 .is_some_and(|id| id != &folder.id)
         }) {
             self.gaps = true;
-            return;
+            return false;
         }
         if let std::collections::hash_map::Entry::Vacant(entry) =
             self.parents.entry(parent.id.clone())
@@ -312,6 +349,7 @@ impl Walk {
             // An existing suggestion can later gain its own parent.
             page.folders.push(child);
         }
+        true
     }
 }
 
