@@ -36,6 +36,8 @@ pub struct State {
     pub lose_first_reservation: bool,
     pub refuse_cancel: bool,
     pub cancellations: Vec<String>,
+    pub stalled_finalizations: BTreeMap<String, Arc<Semaphore>>,
+    pub finalizations: Vec<String>,
     pub limit: Option<u64>,
     requests: BTreeMap<String, Capture>,
 }
@@ -194,7 +196,18 @@ async fn serve(mut stream: TcpStream, origin: &str, shared: Arc<Mutex<State>>) {
         }
         write_response(&mut stream, "200 OK", &()).await;
     } else {
-        let response = api_request(request, origin, &mut shared.lock().unwrap());
+        let (response, release) = {
+            let mut state = shared.lock().unwrap();
+            let release = request
+                .target
+                .strip_prefix("/v1/captures/")
+                .and_then(|target| target.strip_suffix("/finalize"))
+                .and_then(|id| state.stalled_finalizations.remove(id));
+            (api_request(request, origin, &mut state), release)
+        };
+        if let Some(release) = release {
+            release.acquire().await.unwrap().forget();
+        }
         if let Some((status, body)) = response {
             write_response(&mut stream, status, &body).await;
         }
@@ -343,6 +356,7 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         "finalize" => {
             assert_eq!(capture.parts.len(), plan.chunks.len());
             capture.finalized = true;
+            state.finalizations.push(id.into());
             Some((
                 "202 Accepted",
                 json!({
