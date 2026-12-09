@@ -37,6 +37,7 @@ pub struct State {
     pub put_body_starts: Vec<String>,
     pub in_flight: usize,
     pub peak_puts: usize,
+    pub refuse_first_reservation: bool,
     pub lose_first_reservation: bool,
     pub refuse_cancel: bool,
     pub cancellations: Vec<String>,
@@ -317,8 +318,11 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         let reservation: ReservationRequest = serde_json::from_slice(&request.body).unwrap();
         assert!(reservation.maximum_expanded_bytes <= state.limit.unwrap_or(16 * 1024 * 1024));
         let id = reservation.identity.capture_id.clone();
-        state.requests.entry(id).or_default();
         state.reserves.push((reservation, request.body));
+        if std::mem::take(&mut state.refuse_first_reservation) {
+            return Some(("409 Conflict", Value::Null));
+        }
+        state.requests.entry(id).or_default();
         if state.lose_first_reservation {
             state.lose_first_reservation = false;
             return None;
