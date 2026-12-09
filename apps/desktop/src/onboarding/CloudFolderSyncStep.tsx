@@ -90,6 +90,9 @@ function WorkspacePicker({
   const pointerOpen = useRef(false)
   const tabTarget = useRef<HTMLElement | null>(null)
   const selected = workspaces.find((workspace) => workspace.id === value)
+  const selectedLabel = selected
+    ? `${workspaceLabel(selected)}${selected.unavailableReason ? " (access needed)" : ""}`
+    : "Choose workspace"
   return (
     <div className="folder-sync-workspace">
       <span className="folder-sync-info-slot">
@@ -119,8 +122,8 @@ function WorkspacePicker({
             type="button"
             disabled={disabled}
             className="folder-sync-picker type-footnote rounded-control"
-            aria-label={`Workspace for ${folder.name}, ${selected ? workspaceLabel(selected) : "Choose workspace"}`}
-            title={selected ? workspaceLabel(selected) : undefined}
+            aria-label={`Workspace for ${folder.name}, ${selectedLabel}`}
+            title={selectedLabel}
             onPointerDown={(event) => {
               pointerOpen.current =
                 event.pointerType === "mouse" && event.button === 0 && !event.ctrlKey
@@ -129,7 +132,11 @@ function WorkspacePicker({
               pointerOpen.current = false
             }}
           >
-            {selected ? <WorkspaceValue workspace={selected} /> : <span>Choose workspace</span>}
+            {selected && !selected.unavailableReason ? (
+              <WorkspaceValue workspace={selected} />
+            ) : (
+              <span>{selectedLabel}</span>
+            )}
             <ChevronDown size={12} aria-hidden />
           </button>
         </DropdownMenu.Trigger>
@@ -147,8 +154,11 @@ function WorkspacePicker({
                 if (!node.isConnected) return
                 const option =
                   node.querySelector<HTMLElement>(
-                    '[data-folder-workspace-option][data-state="checked"]',
-                  ) ?? node.querySelector<HTMLElement>("[data-folder-workspace-option]")
+                    '[data-folder-workspace-option][data-state="checked"]:not([data-disabled])',
+                  ) ??
+                  node.querySelector<HTMLElement>(
+                    "[data-folder-workspace-option]:not([data-disabled])",
+                  )
                 option?.focus({ preventScroll: true })
               })
               const dismiss = () => setMenu(null)
@@ -185,11 +195,16 @@ function WorkspacePicker({
                 <DropdownMenu.RadioItem
                   key={workspace.id}
                   value={workspace.id}
+                  disabled={!!workspace.unavailableReason}
                   onSelect={() => onChange(workspace.id)}
                   className="ui-menu-item folder-sync-option"
                   data-folder-workspace-option
                 >
-                  <WorkspaceValue workspace={workspace} />
+                  {workspace.unavailableReason ? (
+                    <span>{workspaceLabel(workspace)} (access needed)</span>
+                  ) : (
+                    <WorkspaceValue workspace={workspace} />
+                  )}
                   <DropdownMenu.ItemIndicator>
                     <Check size={14} aria-hidden />
                   </DropdownMenu.ItemIndicator>
@@ -263,6 +278,21 @@ function Identity({
 }) {
   const Icon = blocked ? FolderLock : folder.kind === "repository" ? FolderGit2 : FolderIcon
   const counts = folder.counts
+  const sessionCount = folder.sessionCount
+  let sessionLabel: string | undefined
+  if (sessionCount?.status === "current" || sessionCount?.status === "last-checked") {
+    const count = sessionCount.count
+    sessionLabel = `${count} local ${count === 1 ? "session" : "sessions"} in 30 days`
+    if (sessionCount.status === "last-checked") sessionLabel += " (last checked)"
+  } else if (sessionCount) {
+    sessionLabel = {
+      checking: "Checking local sessions…",
+      incomplete: "Local session count incomplete",
+      unavailable: "Local session count unavailable",
+    }[sessionCount.status]
+  } else if (counts?.sessions !== undefined) {
+    sessionLabel = `${counts.sessions} ${counts.sessions === 1 ? "session" : "sessions"}`
+  }
   return (
     <>
       <Icon size={20} className="folder-sync-glyph text-onboarding-muted" aria-hidden />
@@ -290,10 +320,10 @@ function Identity({
           <span>{folder.displayPath}</span>
           {blocked && <span className="folder-sync-warning">Access needed</span>}
           <>
-            {counts?.sessions !== undefined && (
+            {sessionLabel && (
               <span>
                 <MessageSquare size={12} aria-hidden />
-                {counts.sessions} {counts.sessions === 1 ? "session" : "sessions"}
+                {sessionLabel}
               </span>
             )}
             {!!counts?.clones && (
@@ -302,7 +332,7 @@ function Identity({
                 {counts.clones} {counts.clones === 1 ? "clone" : "clones"}
               </span>
             )}
-            {!!counts?.worktrees && (
+            {counts?.worktrees !== undefined && (sessionCount || counts.worktrees > 0) && (
               <span>
                 <GitBranch size={12} aria-hidden />
                 {counts.worktrees} {counts.worktrees === 1 ? "worktree" : "worktrees"}
@@ -320,33 +350,72 @@ function Identity({
   )
 }
 type Pending =
-  | { kind: "overlap"; folder: Folder; workspaceId: string | null }
+  | {
+      kind: "add" | "overlap"
+      folder: Folder
+      workspaceId: string | null
+      catalog: FolderSyncInputs
+    }
+  | { kind: "approve"; folder: Folder; workspaceId: string }
   | { kind: "remove"; folder: Folder }
-  | { kind: "workspace"; folder: Folder; workspaceId: string; parent: Folder; follows: boolean }
+  | {
+      kind: "workspace"
+      folder: Folder
+      workspaceId: string
+      parent: Folder | null
+      follows: boolean
+    }
 type FocusRequest =
   | { kind: "row"; id: string; reveal: boolean }
   | { kind: "workspace"; id: string }
   | { kind: "element"; element: HTMLElement | null }
   | { kind: "ordinary"; id: string }
   | { kind: "add" }
+  | { kind: "start" }
+
+/** Durable saves return a revision only for the edit that the desktop committed. */
+export type FolderSyncEditorConfirmation = {
+  revision: string
+  available: boolean
+  needsApprovalIds: readonly string[]
+  save(
+    draft: FolderSyncDraft,
+    revision: string,
+    reapproveFolderId?: string,
+  ): Promise<
+    { revision: string; saved: FolderSyncSeed } | { message: string; conflict?: boolean }
+  >
+}
+
 /** Own an in-memory draft. Keep this mounted when inactive to retain choices and scroll position. */
 export function CloudFolderSyncStep({
   inputs: hostInputs,
   seed,
   actions,
   active = true,
+  settings = false,
+  confirmation,
+  notice,
 }: {
   inputs: FolderSyncInputs
   seed?: FolderSyncSeed
   actions: FolderSyncActions
   active?: boolean
+  settings?: boolean
+  confirmation?: FolderSyncEditorConfirmation
+  notice?: ReactNode
 }) {
   const [pickedCatalog, setPickedCatalog] = useState<readonly Folder[] | null>(null)
   const inputs = pickedCatalog ? { ...hostInputs, folders: pickedCatalog } : hostInputs
   const [draft, setDraft] = useState(() => createFolderSyncDraft(inputs, seed))
+  const [revision, setRevision] = useState(confirmation?.revision)
   const [pending, setPending] = useState<Pending | null>(null)
   const [busy, setBusy] = useState(false)
+  const [saveError, setSaveError] = useState<{ message: string; conflict?: boolean } | null>(
+    null,
+  )
   const [announcement, setAnnouncement] = useState("")
+  const startButton = useRef<HTMLButtonElement | null>(null)
   const mounted = useRef(false),
     inFlight = useRef(false),
     entered = useRef(false)
@@ -362,7 +431,13 @@ export function CloudFolderSyncStep({
     ready = getFolderSyncReady(inputs, draft)
   const byId = new Map(inputs.folders.map((folder) => [folder.id, folder]))
   const workspaces = new Map(inputs.workspaces.map((workspace) => [workspace.id, workspace]))
+  const available = confirmation?.available ?? true
+  const canChooseWorkspace = inputs.workspaces.some((item) => !item.unavailableReason)
   const rowId = (id: string) => `folder-sync-row-${encodeURIComponent(id)}`
+  if (settings && !pending && !busy && !saveError && revision !== confirmation?.revision) {
+    setRevision(confirmation?.revision)
+    setDraft({ ...createFolderSyncDraft(inputs, seed), expansion: draft.expansion })
+  }
   const attachRoot = useCallback(
     (node: HTMLElement | null) => {
       root.current = node
@@ -371,11 +446,11 @@ export function CloudFolderSyncStep({
       if (active) {
         inFlight.current = false
         setBusy(false)
-        if (entered.current)
+        if (!settings && entered.current)
           queueMicrotask(() => {
             if (mounted.current) addButton.current?.focus({ preventScroll: true })
           })
-        else {
+        else if (!settings) {
           node.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true })
           entered.current = true
         }
@@ -385,14 +460,61 @@ export function CloudFolderSyncStep({
         generation.current += 1
       }
     },
-    [active],
+    [active, settings],
   )
   function announce(message: string) {
     setAnnouncement(message)
   }
   function restoreOpener() {
+    if (inFlight.current) return
     setFocusRequest({ kind: "element", element: opener.current })
     setPending(null)
+    setSaveError(null)
+  }
+  async function confirm(
+    next: FolderSyncDraft,
+    afterSave: () => void,
+    reapproveFolderId?: string,
+  ) {
+    if (!confirmation || !revision || inFlight.current) return
+    const token = generation.current
+    inFlight.current = true
+    setBusy(true)
+    setSaveError(null)
+    try {
+      const result = await confirmation.save(next, revision, reapproveFolderId)
+      if (!mounted.current || generation.current !== token) return
+      if ("message" in result) setSaveError(result)
+      else {
+        setRevision(result.revision)
+        setDraft({ ...createFolderSyncDraft(inputs, result.saved), expansion: next.expansion })
+        afterSave()
+      }
+    } catch {
+      if (mounted.current && generation.current === token)
+        setSaveError({ message: "Could not save folder choices. Try again." })
+    } finally {
+      if (mounted.current && generation.current === token) {
+        inFlight.current = false
+        setBusy(false)
+        if (!settings && document.activeElement === document.body)
+          setFocusRequest({ kind: "start" })
+      }
+    }
+  }
+  function applyEdit(next: FolderSyncDraft, afterSave: () => void) {
+    if (settings) void confirm(next, afterSave)
+    else {
+      setDraft(next)
+      afterSave()
+    }
+  }
+  function reloadSaved() {
+    if (!confirmation) return
+    setRevision(confirmation.revision)
+    setDraft({ ...createFolderSyncDraft(inputs, seed), expansion: draft.expansion })
+    restoreOpener()
+    if (!settings) setFocusRequest({ kind: "start" })
   }
   function focusRow(next: FolderSyncDraft, id: string, reveal = true, catalog = inputs) {
     const blockedBy = getFolderSyncMembership(catalog, next, id).blockedBy
@@ -410,7 +532,9 @@ export function CloudFolderSyncStep({
     try {
       const outcome = await actions.requestAccess(protectedId)
       if (!mounted.current || generation.current !== token) return
-      const updated = setFolderAccess(next, protectedId, outcome === "granted")
+      const updated = confirmation
+        ? next
+        : setFolderAccess(next, protectedId, outcome === "granted")
       focusRow(updated, id, true, catalog)
       setDraft(updated)
       announce(`${name}: ${outcome === "granted" ? "access allowed" : "access needed"}.`)
@@ -431,10 +555,20 @@ export function CloudFolderSyncStep({
     if (!folder) return
     const overlap = getFolderSyncOverlap(catalog, draft, id)
     if (overlap.affectedRoots.length) {
-      setPending({ kind: "overlap", folder, workspaceId: overlap.sharedWorkspaceId })
+      const workspace = workspaces.get(overlap.sharedWorkspaceId ?? "")
+      setPending({
+        kind: "overlap",
+        folder,
+        catalog,
+        workspaceId: workspace?.unavailableReason ? null : (workspace?.id ?? null),
+      })
       return
     }
     const membership = getFolderSyncMembership(catalog, draft, id)
+    if (settings && !membership.covered) {
+      setPending({ kind: "add", folder, workspaceId: null, catalog })
+      return
+    }
     const next = addFolderToDraft(catalog, draft, id)
     setMotionId(null)
     setDraft(next)
@@ -446,7 +580,7 @@ export function CloudFolderSyncStep({
       announce(
         `${folder.name} ${membership.covered ? "is already on the sync list" : "added"}.`,
       )
-    if (!membership.covered) void requestAccess(next, id, catalog)
+    if (!membership.covered && !confirmation) void requestAccess(next, id, catalog)
   }
   async function pickFolder(element: HTMLElement) {
     if (inFlight.current) return
@@ -460,7 +594,7 @@ export function CloudFolderSyncStep({
       inFlight.current = false
       setBusy(false)
       if (outcome.kind === "picked") {
-        if (outcome.folders) setPickedCatalog(outcome.folders)
+        if (outcome.folders && !confirmation) setPickedCatalog(outcome.folders)
         addFolder(
           outcome.folderId,
           outcome.folders ? { ...inputs, folders: outcome.folders } : inputs,
@@ -485,12 +619,12 @@ export function CloudFolderSyncStep({
       document
         .getElementById(rowId(row.folder.id))
         ?.querySelector<HTMLElement>(".folder-sync-picker") ?? null
-    if (row.assignment === "inherited" && parent) {
+    if (settings || (row.assignment === "inherited" && parent)) {
       setPending({
         kind: "workspace",
         folder: row.folder,
         workspaceId,
-        parent: parent.folder,
+        parent: row.assignment === "inherited" ? (parent?.folder ?? null) : null,
         follows: row.children.some((child) => child.assignment === "inherited"),
       })
       return
@@ -498,29 +632,31 @@ export function CloudFolderSyncStep({
     commitWorkspace(row.folder, workspaceId)
   }
   function commitWorkspace(folder: Folder, workspaceId: string) {
-    setDraft(setFolderWorkspace(inputs, draft, folder.id, workspaceId))
-    setPending(null)
-    setFocusRequest({ kind: "workspace", id: folder.id })
-    announce(`${folder.name} will use ${workspaceLabel(workspaces.get(workspaceId)!)}.`)
+    applyEdit(setFolderWorkspace(inputs, draft, folder.id, workspaceId), () => {
+      setPending(null)
+      setFocusRequest({ kind: "workspace", id: folder.id })
+      announce(`${folder.name} will use ${workspaceLabel(workspaces.get(workspaceId)!)}.`)
+    })
   }
   function remove(folder: Folder, choice: "all" | "keep" = "all") {
     const removal = getFolderSyncRemoval(inputs, draft, folder.id)
     const membership = getFolderSyncMembership(inputs, draft, folder.id)
     const next = removeFolderFromDraft(inputs, draft, folder.id, choice)
-    setDraft(next)
-    setPending(null)
-    if (choice === "keep" && removal.immediateChildren.length)
-      focusRow(next, removal.immediateChildren[0]!.folderId)
-    else if (
-      membership.rootId !== folder.id &&
-      folder.parentId &&
-      getFolderSyncMembership(inputs, next, folder.parentId).covered
-    )
-      focusRow(next, folder.parentId)
-    else setFocusRequest({ kind: "add" })
-    announce(
-      `${folder.name} removed.${removal.requiresChoice ? ` ${Math.max(0, removal.includedCount - 1)} subfolders ${choice === "keep" ? "kept" : "removed"}.` : ""}`,
-    )
+    applyEdit(next, () => {
+      setPending(null)
+      if (choice === "keep" && removal.immediateChildren.length)
+        focusRow(next, removal.immediateChildren[0]!.folderId)
+      else if (
+        membership.rootId !== folder.id &&
+        folder.parentId &&
+        getFolderSyncMembership(inputs, next, folder.parentId).covered
+      )
+        focusRow(next, folder.parentId)
+      else setFocusRequest({ kind: "add" })
+      announce(
+        `${folder.name} removed.${removal.requiresChoice ? ` ${Math.max(0, removal.includedCount - 1)} subfolders ${choice === "keep" ? "kept" : "removed"}.` : ""}`,
+      )
+    })
   }
   function renderRows(
     branches: readonly FolderSyncRow[],
@@ -582,14 +718,39 @@ export function CloudFolderSyncStep({
                 Resolve access
               </button>
             ) : (
-              <WorkspacePicker
-                folder={row.folder}
-                workspaces={inputs.workspaces}
-                value={row.workspaceId}
-                explicit={row.assignment === "explicit"}
-                disabled={busy}
-                onChange={(id) => changeWorkspace(row, parent, id)}
-              />
+              <div className="min-w-0">
+                <WorkspacePicker
+                  folder={row.folder}
+                  workspaces={inputs.workspaces}
+                  value={row.workspaceId}
+                  explicit={row.assignment === "explicit"}
+                  disabled={busy || !canChooseWorkspace}
+                  onChange={(id) => changeWorkspace(row, parent, id)}
+                />
+                {settings && confirmation?.needsApprovalIds.includes(row.folder.id) && (
+                  <button
+                    type="button"
+                    disabled={
+                      busy ||
+                      !available ||
+                      !workspaces.has(row.workspaceId) ||
+                      !!workspaces.get(row.workspaceId)?.unavailableReason
+                    }
+                    className="folder-sync-resolve type-footnote"
+                    aria-label={`Review sync for ${row.folder.name}`}
+                    onClick={(event) => {
+                      opener.current = event.currentTarget
+                      setPending({
+                        kind: "approve",
+                        folder: row.folder,
+                        workspaceId: row.workspaceId,
+                      })
+                    }}
+                  >
+                    Review sync
+                  </button>
+                )}
+              </div>
             )}
             <button
               type="button"
@@ -598,7 +759,10 @@ export function CloudFolderSyncStep({
               aria-label={`Remove ${row.folder.name}`}
               onClick={(event) => {
                 opener.current = event.currentTarget
-                if (getFolderSyncRemoval(inputs, draft, row.folder.id).requiresChoice)
+                if (
+                  settings ||
+                  getFolderSyncRemoval(inputs, draft, row.folder.id).requiresChoice
+                )
                   setPending({ kind: "remove", folder: row.folder })
                 else remove(row.folder)
               }}
@@ -625,207 +789,310 @@ export function CloudFolderSyncStep({
     ))
   }
   const pendingOverlap =
-    pending?.kind === "overlap" ? getFolderSyncOverlap(inputs, draft, pending.folder.id) : null
+    pending?.kind === "overlap"
+      ? getFolderSyncOverlap(pending.catalog, draft, pending.folder.id)
+      : null
   const pendingRemoval =
     pending?.kind === "remove" ? getFolderSyncRemoval(inputs, draft, pending.folder.id) : null
+  const pendingWorkspace =
+    pending && "workspaceId" in pending ? workspaces.get(pending.workspaceId ?? "") : undefined
+  const addConfirmation =
+    pending && (pending.kind === "overlap" || pending.kind === "add") && pendingWorkspace
+      ? (pending.kind === "overlap" ? confirmFolderOverlap : addFolderToDraft)(
+          pending.catalog,
+          draft,
+          pending.folder.id,
+          pendingWorkspace.id,
+        )
+      : null
+  const canConfirmWorkspace =
+    !busy &&
+    available &&
+    !!pendingWorkspace &&
+    !pendingWorkspace.unavailableReason &&
+    !saveError?.conflict
+  const cancelDialog = (
+    <button type="button" disabled={busy} data-dialog-cancel onClick={restoreOpener}>
+      Cancel
+    </button>
+  )
   function summary(ids: readonly { folderId: string; workspaceId: string }[]) {
     return (
       <ul className="folder-sync-confirm-list">
         {ids.map(({ folderId, workspaceId }) => (
           <li key={folderId}>
             <div>
-              <strong>{byId.get(folderId)!.name}</strong>
+              <strong>{byId.get(folderId)?.name ?? "Unavailable folder"}</strong>
               <span className="type-footnote text-onboarding-muted">
-                {byId.get(folderId)!.displayPath}
+                {byId.get(folderId)?.displayPath}
               </span>
             </div>
             <span className="folder-sync-workspace-value">
-              <WorkspaceValue workspace={workspaces.get(workspaceId)!} />
+              {workspaces.get(workspaceId)?.label ?? "Workspace unavailable"}
             </span>
           </li>
         ))}
       </ul>
     )
   }
+  const Root = settings ? "div" : "main"
+  const list = (
+    <div className="folder-sync-lists">
+      <section aria-label="Added folders">
+        {rows.length ? (
+          <ul className="folder-sync-panel">{renderRows(rows)}</ul>
+        ) : (
+          <div className="folder-sync-empty">
+            <FolderIcon size={20} aria-hidden />
+            <div>
+              <strong className="type-callout">No folders added yet</strong>
+              <p className="type-callout text-onboarding-muted">
+                <button
+                  disabled={busy || !canChooseWorkspace}
+                  type="button"
+                  onClick={(event) => {
+                    void pickFolder(event.currentTarget)
+                  }}
+                  className="folder-sync-inline-add"
+                >
+                  Add a folder
+                </button>{" "}
+                {suggestions.length ? "or choose a suggestion below." : "to sync its sessions."}
+              </p>
+            </div>
+          </div>
+        )}
+      </section>
+      {suggestions.length > 0 && (
+        <section aria-labelledby="folder-sync-suggested-title">
+          <h2 id="folder-sync-suggested-title" className="type-title-3">
+            Suggested
+          </h2>
+          <ul className="folder-sync-panel">
+            {suggestions.map((folder) => (
+              <li key={folder.id}>
+                <div className="folder-sync-row folder-sync-suggestion">
+                  <Identity
+                    folder={folder}
+                    childCount={
+                      inputs.folders.filter((candidate) => candidate.parentId === folder.id)
+                        .length
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="folder-sync-suggest-add type-footnote"
+                    disabled={busy || !canChooseWorkspace}
+                    aria-label={`Add ${folder.name}`}
+                    onClick={(event) => {
+                      opener.current = event.currentTarget
+                      addFolder(folder.id)
+                    }}
+                  >
+                    <Plus size={12} aria-hidden />
+                    Add
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </div>
+  )
   return (
-    <main ref={attachRoot} className="onboarding-shell folder-sync-step">
-      <div data-tauri-drag-region className="onboarding-drag-region" />
-      <section className="folder-sync-body">
+    <Root
+      ref={attachRoot}
+      hidden={!active}
+      className={
+        active
+          ? settings
+            ? "folder-sync-step"
+            : "onboarding-shell folder-sync-step"
+          : "hidden!"
+      }
+    >
+      {!settings && <div data-tauri-drag-region className="onboarding-drag-region" />}
+      <section className={settings ? "grid gap-2" : "folder-sync-body"}>
         <header className="folder-sync-heading">
-          <h1 tabIndex={-1} className="type-cloud-folder-title">
-            Folders to sync to <span className="text-brand">antiburn</span>
-          </h1>
+          {!settings && (
+            <h1 tabIndex={-1} className="type-cloud-folder-title">
+              Folders to sync to <span className="text-brand">antiburn</span>
+            </h1>
+          )}
           <div className="folder-sync-byline">
-            <p className="type-onboarding-body text-onboarding-muted">
-              Choose folders and subfolders to include when you start syncing.
+            <p
+              className={
+                settings
+                  ? "type-footnote text-label-secondary"
+                  : "type-onboarding-body text-onboarding-muted"
+              }
+            >
+              {confirmation
+                ? "Sync full sessions from approved folders and matching Git checkouts, starting with the last 30 days."
+                : "Choose folders and subfolders to include when you start syncing."}
             </p>
             <button
               ref={addButton}
               type="button"
-              disabled={busy}
-              className="folder-sync-add onboarding-secondary type-body"
-              onClick={(event) => {
-                void pickFolder(event.currentTarget)
-              }}
+              disabled={busy || !canChooseWorkspace}
+              className={
+                settings
+                  ? "ui-push-button shrink-0"
+                  : "folder-sync-add onboarding-secondary type-body"
+              }
+              onClick={(event) => void pickFolder(event.currentTarget)}
             >
               <Plus size={14} aria-hidden />
               Add folder
             </button>
           </div>
         </header>
-        <ScrollPane
-          className="folder-sync-scroll"
-          viewportClassName="folder-sync-viewport"
-          viewportRef={viewport}
-          viewportLabel="Folders to sync and suggestions"
-          viewportTabIndex={0}
-          bottomEdgeFade
-        >
-          <div className="folder-sync-lists">
-            <section aria-label="Added folders">
-              {rows.length ? (
-                <ul className="folder-sync-panel">{renderRows(rows)}</ul>
-              ) : (
-                <div className="folder-sync-empty">
-                  <FolderIcon size={20} aria-hidden />
-                  <div>
-                    <strong className="type-callout">No folders added yet</strong>
-                    <p className="type-callout text-onboarding-muted">
-                      <button
-                        disabled={busy}
-                        type="button"
-                        onClick={(event) => {
-                          void pickFolder(event.currentTarget)
-                        }}
-                        className="folder-sync-inline-add"
-                      >
-                        Add a folder
-                      </button>{" "}
-                      {suggestions.length
-                        ? "or choose a suggestion below."
-                        : "to sync its sessions."}
-                    </p>
-                  </div>
-                </div>
-              )}
-            </section>
-            {suggestions.length > 0 && (
-              <section aria-labelledby="folder-sync-suggested-title">
-                <h2 id="folder-sync-suggested-title" className="type-title-3">
-                  Suggested
-                </h2>
-                <ul className="folder-sync-panel">
-                  {suggestions.map((folder) => (
-                    <li key={folder.id}>
-                      <div className="folder-sync-row folder-sync-suggestion">
-                        <Identity
-                          folder={folder}
-                          childCount={
-                            inputs.folders.filter(
-                              (candidate) => candidate.parentId === folder.id,
-                            ).length
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="folder-sync-suggest-add type-footnote"
-                          disabled={busy}
-                          aria-label={`Add ${folder.name}`}
-                          onClick={(event) => {
-                            opener.current = event.currentTarget
-                            addFolder(folder.id)
-                          }}
-                        >
-                          <Plus size={12} aria-hidden />
-                          Add
-                        </button>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-          </div>
-        </ScrollPane>
+        {notice}
+        {settings ? (
+          list
+        ) : (
+          <ScrollPane
+            className="folder-sync-scroll"
+            viewportClassName="folder-sync-viewport"
+            viewportRef={viewport}
+            viewportLabel="Folders to sync and suggestions"
+            viewportTabIndex={0}
+            bottomEdgeFade
+          >
+            {list}
+          </ScrollPane>
+        )}
       </section>
-      <footer className="onboarding-footer">
-        <button
-          type="button"
-          className="onboarding-secondary"
-          disabled={busy}
-          onClick={actions.onBack}
-        >
-          Back
-        </button>
-        <div className="onboarding-actions">
+      {!settings && (
+        <footer className="onboarding-footer">
           <button
             type="button"
             className="onboarding-secondary"
             disabled={busy}
-            onClick={actions.onContinueLocally}
+            onClick={actions.onBack}
           >
-            Continue locally
+            Back
           </button>
-          <button
-            type="button"
-            className="onboarding-primary"
-            disabled={busy || ready.length === 0}
-            onClick={async () => {
-              if (inFlight.current) return
-              const token = generation.current
-              inFlight.current = true
-              setBusy(true)
-              const snapshot = Object.freeze(
-                ready.map((folder) => Object.freeze({ ...folder })),
-              )
-              try {
-                await actions.startSync(snapshot)
-              } catch {
-                if (mounted.current && token === generation.current)
-                  announce("Could not confirm folder choices. Try Start syncing again.")
-              } finally {
-                inFlight.current = false
-                if (mounted.current && token === generation.current) setBusy(false)
-              }
-            }}
-          >
-            Start syncing
-          </button>
-        </div>
-      </footer>
+          {saveError && (
+            <div className="type-callout text-system-red-text" role="alert">
+              {saveError.message}
+              {saveError.conflict && (
+                <button className="onboarding-secondary" onClick={reloadSaved}>
+                  Reload saved folders
+                </button>
+              )}
+            </div>
+          )}
+          <div className="onboarding-actions">
+            <button
+              type="button"
+              className="onboarding-secondary"
+              disabled={busy}
+              onClick={actions.onContinueLocally}
+            >
+              Continue locally
+            </button>
+            <button
+              ref={startButton}
+              type="button"
+              className="onboarding-primary"
+              disabled={busy || !available || ready.length === 0 || saveError?.conflict}
+              onClick={async () => {
+                if (inFlight.current) return
+                if (confirmation) {
+                  await confirm(draft, () => {})
+                  return
+                }
+                const token = generation.current
+                inFlight.current = true
+                setBusy(true)
+                const snapshot = Object.freeze(
+                  ready.map((folder) => Object.freeze({ ...folder })),
+                )
+                try {
+                  await actions.startSync?.(snapshot)
+                } catch {
+                  if (mounted.current && token === generation.current)
+                    announce("Could not confirm folder choices. Try Start syncing again.")
+                } finally {
+                  inFlight.current = false
+                  if (mounted.current && token === generation.current) setBusy(false)
+                }
+              }}
+            >
+              Start syncing
+            </button>
+          </div>
+        </footer>
+      )}
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {announcement}
       </div>
       {pending && (
         <Confirmation
           title={
-            pending.kind === "overlap"
-              ? `Add ${pending.folder.name}?`
-              : pending.kind === "remove"
-                ? `Remove ${pending.folder.name}?`
-                : `Change ${pending.folder.name}’s workspace?`
+            pending.kind === "approve"
+              ? `Sync ${pending.folder.name}?`
+              : pending.kind === "overlap" || pending.kind === "add"
+                ? `Add ${pending.folder.name}?`
+                : pending.kind === "remove"
+                  ? `Remove ${pending.folder.name}?`
+                  : `Change ${pending.folder.name}’s workspace?`
           }
           onCancel={restoreOpener}
         >
-          {pending.kind === "overlap" && pendingOverlap && (
+          {pending.kind === "approve" && (
             <>
               <p>
-                The{" "}
-                {pendingOverlap.affectedRoots.length === 1
-                  ? "subfolder below will"
-                  : "subfolders below will"}{" "}
-                be listed under {pending.folder.name} and keep{" "}
-                {pendingOverlap.affectedRoots.length === 1 ? "its" : "their"} settings.
+                Sync full sessions for this folder in{" "}
+                {workspaces.get(pending.workspaceId)?.label ?? "the selected workspace"}.
               </p>
-              {summary(pendingOverlap.affectedRoots)}
-              <p>You can change these choices before starting sync.</p>
+              <div className="folder-sync-dialog-actions">
+                {cancelDialog}
+                <button
+                  type="button"
+                  className="onboarding-primary"
+                  disabled={!canConfirmWorkspace}
+                  onClick={() =>
+                    void confirm(
+                      draft,
+                      () => {
+                        setPending(null)
+                        setFocusRequest({ kind: "workspace", id: pending.folder.id })
+                      },
+                      pending.folder.id,
+                    )
+                  }
+                >
+                  Sync folder
+                </button>
+              </div>
+            </>
+          )}
+          {(pending.kind === "add" || (pending.kind === "overlap" && pendingOverlap)) && (
+            <>
+              {pendingOverlap && (
+                <>
+                  <p>
+                    The{" "}
+                    {pendingOverlap.affectedRoots.length === 1
+                      ? "subfolder below will"
+                      : "subfolders below will"}{" "}
+                    be listed under {pending.folder.name} and keep{" "}
+                    {pendingOverlap.affectedRoots.length === 1 ? "its" : "their"} settings.
+                  </p>
+                  {summary(pendingOverlap.affectedRoots)}
+                </>
+              )}
               <div className="folder-sync-confirm-workspace">
                 <span>Workspace for {pending.folder.name}</span>
-                {pendingOverlap.sharedWorkspaceId ? (
+                {!settings &&
+                pendingOverlap?.sharedWorkspaceId &&
+                pendingWorkspace &&
+                !pendingWorkspace.unavailableReason ? (
                   <span className="folder-sync-workspace-value">
-                    <WorkspaceValue
-                      workspace={workspaces.get(pendingOverlap.sharedWorkspaceId)!}
-                    />
+                    <WorkspaceValue workspace={pendingWorkspace} />
                   </span>
                 ) : (
                   <WorkspacePicker
@@ -833,33 +1100,32 @@ export function CloudFolderSyncStep({
                     workspaces={inputs.workspaces}
                     value={pending.workspaceId}
                     explicit
+                    disabled={busy || !!saveError?.conflict}
                     onChange={(workspaceId) => setPending({ ...pending, workspaceId })}
                   />
                 )}
               </div>
+              {settings && addConfirmation && (
+                <p>
+                  Includes the known subfolders of {pending.folder.name}. You can change their
+                  choices after adding the folder.
+                </p>
+              )}
               <div className="folder-sync-dialog-actions">
-                <button type="button" data-dialog-cancel onClick={restoreOpener}>
-                  Cancel
-                </button>
+                {cancelDialog}
                 <button
                   type="button"
                   className="onboarding-primary"
-                  disabled={!pending.workspaceId}
+                  disabled={!canConfirmWorkspace}
                   onClick={() => {
-                    const next = confirmFolderOverlap(
-                      inputs,
-                      draft,
-                      pending.folder.id,
-                      pending.workspaceId!,
-                    )
-                    setDraft(next)
-                    setPending(null)
-                    setMotionId(null)
-                    focusRow(next, pending.folder.id)
-                    announce(
-                      `${pending.folder.name} added. Existing subfolders kept their workspaces.`,
-                    )
-                    void requestAccess(next, pending.folder.id)
+                    if (!addConfirmation) return
+                    applyEdit(addConfirmation, () => {
+                      setPending(null)
+                      setMotionId(null)
+                      focusRow(addConfirmation, pending.folder.id)
+                      announce(`${pending.folder.name} added.`)
+                      if (!confirmation) void requestAccess(addConfirmation, pending.folder.id)
+                    })
                   }}
                 >
                   Add {pending.folder.name}
@@ -870,24 +1136,30 @@ export function CloudFolderSyncStep({
           {pending.kind === "remove" && pendingRemoval && (
             <>
               <p>
-                You’re removing {pending.folder.name}. Keep all its subfolders on the sync list
-                with their current workspaces, or remove them all.
+                {pendingRemoval.requiresChoice
+                  ? `Keep all subfolders of ${pending.folder.name} with their current workspaces, or remove them all.`
+                  : `Stop syncing ${pending.folder.name}${pendingRemoval.includedCount > 1 ? " and its subfolders" : ""}?`}
               </p>
-              {summary(pendingRemoval.immediateChildren)}
+              {pendingRemoval.requiresChoice && summary(pendingRemoval.immediateChildren)}
               <div className="folder-sync-dialog-actions">
-                <button type="button" data-dialog-cancel onClick={restoreOpener}>
-                  Cancel
-                </button>
-                <button type="button" onClick={() => remove(pending.folder, "all")}>
-                  Remove all
-                </button>
+                {cancelDialog}
                 <button
                   type="button"
-                  className="onboarding-primary"
-                  onClick={() => remove(pending.folder, "keep")}
+                  disabled={busy || !!saveError?.conflict}
+                  onClick={() => remove(pending.folder, "all")}
                 >
-                  Keep all subfolders
+                  {pendingRemoval.requiresChoice ? "Remove all" : "Remove folder"}
                 </button>
+                {pendingRemoval.requiresChoice && (
+                  <button
+                    type="button"
+                    className="onboarding-primary"
+                    disabled={busy || !!saveError?.conflict}
+                    onClick={() => remove(pending.folder, "keep")}
+                  >
+                    Keep all subfolders
+                  </button>
+                )}
               </div>
             </>
           )}
@@ -895,28 +1167,41 @@ export function CloudFolderSyncStep({
             <>
               <p>
                 {pending.folder.name} will use{" "}
-                <strong>{workspaceLabel(workspaces.get(pending.workspaceId)!)}</strong> and stop
-                inheriting its workspace from {pending.parent.name}.
+                <strong>
+                  {workspaces.get(pending.workspaceId)?.label ?? "an unavailable workspace"}
+                </strong>
+                {pending.parent &&
+                  ` and stop inheriting its workspace from ${pending.parent.name}`}
+                .
               </p>
               {pending.follows && (
                 <p>
                   Subfolders that follow {pending.folder.name} will also use{" "}
-                  {workspaceLabel(workspaces.get(pending.workspaceId)!)}.
+                  {workspaces.get(pending.workspaceId)?.label ?? "an unavailable workspace"}.
                 </p>
               )}
               <div className="folder-sync-dialog-actions">
-                <button type="button" data-dialog-cancel onClick={restoreOpener}>
-                  Cancel
-                </button>
+                {cancelDialog}
                 <button
                   type="button"
                   className="onboarding-primary"
+                  disabled={!canConfirmWorkspace}
                   onClick={() => commitWorkspace(pending.folder, pending.workspaceId)}
                 >
-                  Use {workspaceLabel(workspaces.get(pending.workspaceId)!)}
+                  Use {workspaces.get(pending.workspaceId)?.label ?? "workspace"}
                 </button>
               </div>
             </>
+          )}
+          {settings && saveError && (
+            <div className="type-callout text-system-red-text" role="alert">
+              {saveError.message}
+              {saveError.conflict && (
+                <button className="ui-push-button" onClick={reloadSaved}>
+                  Reload saved folders
+                </button>
+              )}
+            </div>
           )}
         </Confirmation>
       )}
@@ -928,7 +1213,8 @@ export function CloudFolderSyncStep({
           setFocusRequest(null)
           const row = "id" in request ? document.getElementById(rowId(request.id)) : null
           let target: HTMLElement | null = addButton.current
-          if (request.kind === "element")
+          if (request.kind === "start") target = startButton.current
+          else if (request.kind === "element")
             target = request.element?.isConnected ? request.element : addButton.current
           else if (request.kind === "workspace")
             target = row?.querySelector<HTMLElement>(".folder-sync-picker") ?? addButton.current
@@ -953,6 +1239,6 @@ export function CloudFolderSyncStep({
           target?.focus({ preventScroll: true })
         }}
       />
-    </main>
+    </Root>
   )
 }
