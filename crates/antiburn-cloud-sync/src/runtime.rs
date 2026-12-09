@@ -104,7 +104,7 @@ enum Outcome {
     Released,
     ConfirmCancelled,
     RecoveryRequired,
-    Retry,
+    Retry(DeliveryState),
 }
 
 type LaneResult = (String, Outcome, u32);
@@ -164,15 +164,12 @@ impl<T: TransportFactory> Runtime<T> {
         let mut check_capacity = true;
         let mut full_spool = None;
         let mut fallback = Instant::now() + QUEUE_RECHECK;
-        let mut expiry: Option<i64> = None;
+        let mut expiry_notified_through_ms = now_ms();
         while !*stop.borrow() && stop.has_changed().is_ok() {
             if Instant::now() >= fallback {
                 fallback = Instant::now() + QUEUE_RECHECK;
                 check_policy = true;
                 check_capacity = true;
-            }
-            if expiry.is_some_and(|deadline| deadline <= now_ms()) {
-                self.queue.publish_change();
             }
             if check_policy {
                 check_policy = self
@@ -194,9 +191,16 @@ impl<T: TransportFactory> Runtime<T> {
                         transfer_ids.get(1).cloned().unwrap_or_default(),
                         export_id.clone(),
                     ],
+                    expiry_notified_through_ms,
                     self.worker.owner.clone(),
                 )
                 .await?;
+            let now = now_ms();
+            let expiry = schedule.expires_at_ms;
+            if expiry.is_some_and(|deadline| deadline <= now) {
+                self.queue.publish_change();
+                expiry_notified_through_ms = now;
+            }
             if *stop.borrow() || stop.has_changed().is_err() {
                 break;
             }
@@ -208,7 +212,6 @@ impl<T: TransportFactory> Runtime<T> {
                 transfer_ids.push(work.delivery.identity.capture_id.clone());
                 self.spawn_lane(&mut transfers, work)?;
             }
-            expiry = schedule.expires_at_ms;
             let deadline =
                 schedule
                     .ready_at_ms
@@ -216,8 +219,7 @@ impl<T: TransportFactory> Runtime<T> {
                     .chain(expiry)
                     .min()
                     .map_or(fallback, |due| {
-                        let wait =
-                            Duration::from_millis(due.saturating_sub(now_ms()).max(0) as u64);
+                        let wait = Duration::from_millis(due.saturating_sub(now).max(0) as u64);
                         fallback.min(Instant::now() + wait.min(QUEUE_RECHECK))
                     });
             tokio::select! {
@@ -291,7 +293,11 @@ impl<T: TransportFactory> Runtime<T> {
             Outcome::Released => self.queue.release(&id, owner).await?,
             Outcome::ConfirmCancelled => self.queue.confirm_cancelled(&id, owner).await?,
             Outcome::RecoveryRequired => self.queue.require_recovery(&id, owner).await?,
-            Outcome::Retry => self.queue.defer(&id, retry_delay(failures), owner).await?,
+            Outcome::Retry(state) => {
+                self.queue
+                    .defer(&id, state, retry_delay(failures), owner)
+                    .await?
+            }
         }
         Ok(())
     }
@@ -310,7 +316,7 @@ impl<T: TransportFactory> Worker<T> {
         };
         Ok((
             work.delivery.identity.capture_id,
-            result.unwrap_or(Outcome::Retry),
+            result.unwrap_or(Outcome::Retry(work.state)),
             work.failures,
         ))
     }
@@ -457,13 +463,18 @@ impl<T: TransportFactory> Worker<T> {
                 .mark_manifest_dispatch(delivery, &self.owner)
                 .map_err(|_| CaptureError::Transport(TransportError::Offline))?;
         }
-        let result = match claim.resume_step_without_finalization_replay(&mut transport) {
+        let (result, status_checked) = match claim
+            .resume_step_without_finalization_replay(&mut transport)
+        {
             Err(CaptureError::Transport(TransportError::Conflict))
                 if saved.state == CaptureState::AwaitingIntegrity =>
             {
-                claim.replay_finalization(FinalizationReplay::AfterConflict, &mut transport)
+                (
+                    claim.replay_finalization(FinalizationReplay::AfterConflict, &mut transport),
+                    false,
+                )
             }
-            result => result,
+            result => (result, true),
         };
         let step = match result {
             Ok(step) => step,
@@ -476,14 +487,13 @@ impl<T: TransportFactory> Worker<T> {
             }
         };
         let progress = step.uploaded_chunk.is_some() || transfer_progressed(&saved, &step.entry);
-        if !progress
-            && saved.state == CaptureState::AwaitingIntegrity
-            && !saved.attempt_retired
-            && step
-                .entry
-                .server_status
-                .as_ref()
-                .is_some_and(|status| !status.integrity_accepted)
+        // An unchanged AwaitingIntegrity step checked the exact saved status.
+        // Expiry discards provisional receipts, but an unconfirmed finalize
+        // still needs exact replay. After a 202, keep polling a retired attempt.
+        if status_checked
+            && !progress
+            && step.entry.state == CaptureState::AwaitingIntegrity
+            && (!step.entry.attempt_retired || !step.entry.completion_submitted)
         {
             match claim.replay_finalization(FinalizationReplay::Pending, &mut transport) {
                 Ok(replay) => {
