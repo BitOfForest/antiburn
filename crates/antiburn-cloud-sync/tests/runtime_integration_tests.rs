@@ -28,6 +28,8 @@ use tokio::{
 mod fixtures;
 #[path = "support/loopback.rs"]
 mod loopback;
+#[path = "support/policy_runtime.rs"]
+mod policy_runtime;
 
 use loopback::Loopback;
 
@@ -212,6 +214,19 @@ impl Authority for TestAuthority {
             assert_eq!(delivery.approval_ids, [1].into());
         }
         Ok("synthetic-access".into())
+    }
+
+    fn authorize_upload_target(
+        &self,
+        delivery: &Delivery,
+        origin: &str,
+        path: &str,
+    ) -> Result<(), TransportError> {
+        if origin == delivery.service.resource && path.starts_with("/parts/") {
+            Ok(())
+        } else {
+            Err(TransportError::Unauthorized)
+        }
     }
 }
 
@@ -448,13 +463,16 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     assert!(entry_directory.join("record.json").exists());
     assert!(entry_directory.join("chunk-transcript-00000.gz").exists());
     fs::remove_file(delivery.locator.location).unwrap();
+    let deletion = tree.spool().join(".delete-receipt");
+    fs::rename(&entry_directory, &deletion).unwrap();
     database
         .execute_batch("DROP TRIGGER reject_test_receipt")
         .unwrap();
-    let (stop, worker) = start(
-        tree.open(queue.clone(), &server.service, Providers::new(), false)
-            .await,
-    );
+    let runtime = tree
+        .open(queue.clone(), &server.service, Providers::new(), false)
+        .await;
+    assert!(deletion.join("record.json").exists());
+    let (stop, worker) = start(runtime);
     until(async || released(&queue, "receipt").await).await;
     stop.send(true).unwrap();
     worker.await.unwrap().unwrap();
@@ -465,6 +483,7 @@ async fn verified_receipt_survives_failed_sqlite_commit_and_source_removal() {
     assert!(receipt.required_bytes > 0);
     assert_eq!(receipt.confirmed_bytes, receipt.required_bytes);
     assert!(!entry_directory.exists());
+    assert!(!deletion.exists());
     let reopened = Queue::open(tree.db_path()).await.unwrap();
     assert_eq!(
         reopened.status("receipt").await.unwrap(),

@@ -1,5 +1,13 @@
 //! Durable Cloud delivery selection, retry state, and verified receipts.
 
+mod observations;
+mod owner;
+mod policy;
+
+pub use observations::{SourceCursor, SourceObservation, SourcePage, SourcePageResult};
+pub(crate) use owner::QueueOwner;
+pub use policy::{DispatchGuard, bind_legacy_evidence};
+
 use antiburn_cloud_capture::{
     AcceptedSourceFingerprint, CaptureIdentity, CaptureState, QueueEntry, ServerStatus,
     SourceLocator,
@@ -9,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fmt,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -32,6 +41,8 @@ pub enum QueueError {
     InvalidState,
     /// An I/O, SQLite, or blocking worker failure.
     Unavailable,
+    /// Another worker owns the Cloud database, or its name has been replaced.
+    OwnerBusy,
 }
 
 impl fmt::Display for QueueError {
@@ -101,12 +112,12 @@ impl Delivery {
             || self.activity_at_ms <= 0
             || self.activity_key.is_empty()
             || self.activity_key.len() > 512
+            || self.activity_key.chars().any(char::is_control)
             || self.source_version.is_empty()
             || self.source_version.len() > 512
             || self.approval_ids.is_empty()
             || self.approval_ids.len() > 100
             || self.approval_ids.iter().any(|id| *id <= 0)
-            || self.approved_folders.is_empty()
             || self.approved_folders.len() > 100
             || self.approved_folders.iter().any(|path| !path.is_absolute())
             || self
@@ -120,11 +131,7 @@ impl Delivery {
         {
             return Err(QueueError::InvalidDelivery);
         }
-        let bytes = serde_json::to_vec(self).map_err(|_| QueueError::InvalidDelivery)?;
-        if bytes.len() > MAX_DELIVERY_BYTES {
-            return Err(QueueError::InvalidDelivery);
-        }
-        Ok(bytes)
+        encode_bounded(self, MAX_DELIVERY_BYTES)
     }
 }
 
@@ -137,6 +144,12 @@ pub enum DeliveryState {
     Frozen,
     /// SQLite holds the verified integrity receipt and terminal byte counts.
     Accepted,
+    /// Current policy revoked this work. Only its original request can reconcile.
+    Revoked,
+    /// An interrupted export must reconcile before it can release saved bytes.
+    RecoveryRequired,
+    /// The worker saved proof of cancellation or that no request could have sent.
+    Cancelled,
 }
 
 impl DeliveryState {
@@ -145,6 +158,9 @@ impl DeliveryState {
             Self::Selected => "selected",
             Self::Frozen => "frozen",
             Self::Accepted => "accepted",
+            Self::Revoked => "revoked",
+            Self::RecoveryRequired => "recovery_required",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -153,6 +169,9 @@ impl DeliveryState {
             "selected" => Ok(Self::Selected),
             "frozen" => Ok(Self::Frozen),
             "accepted" => Ok(Self::Accepted),
+            "revoked" => Ok(Self::Revoked),
+            "recovery_required" => Ok(Self::RecoveryRequired),
+            "cancelled" => Ok(Self::Cancelled),
             _ => Err(QueueError::InvalidState),
         }
     }
@@ -208,6 +227,7 @@ pub(crate) struct Work {
     pub state: DeliveryState,
     pub export_started: bool,
     pub failures: u32,
+    pub evidence: Option<crate::policy::SourceEvidence>,
 }
 
 impl Queue {
@@ -226,6 +246,10 @@ impl Queue {
                      CREATE TABLE IF NOT EXISTS sync_spool (
                          id INTEGER PRIMARY KEY CHECK (id = 1),
                          path TEXT NOT NULL
+                     ) STRICT;
+                     CREATE TABLE IF NOT EXISTS sync_spool_identity (
+                         id INTEGER PRIMARY KEY CHECK (id = 1),
+                         physical_id TEXT NOT NULL
                      ) STRICT;
                      CREATE TABLE IF NOT EXISTS sync_deliveries (
                          capture_id TEXT PRIMARY KEY NOT NULL,
@@ -249,20 +273,56 @@ impl Queue {
                          spool_released INTEGER NOT NULL DEFAULT 0,
                          UNIQUE (issuer, resource, account_id, destination_id, source_id, activity_key)
                      ) STRICT;
-                     CREATE INDEX IF NOT EXISTS sync_delivery_ready
-                     ON sync_deliveries (
-                         state, activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
-                     );",
+                     DROP INDEX IF EXISTS sync_delivery_ready;
+                     CREATE INDEX IF NOT EXISTS sync_export_ready
+                     ON sync_deliveries (ready_at_ms)
+                     WHERE state = 'selected' AND spool_released = 0;
+                     CREATE INDEX IF NOT EXISTS sync_transfer_ready
+                     ON sync_deliveries (ready_at_ms)
+                     WHERE state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')
+                       AND spool_released = 0;
+                     CREATE INDEX IF NOT EXISTS sync_outstanding
+                     ON sync_deliveries (issuer, resource, account_id, source_id)
+                     WHERE state IN ('selected', 'frozen');",
                 )?;
+                policy::migrate(connection).map_err(|_| QueueError::Unavailable)?;
+                observations::migrate(connection)?;
                 Ok(())
             })
             .await?;
         Ok(queue)
     }
 
-    /// Require the same spool path on every worker start for this database.
-    pub(crate) async fn bind_spool(&self, path: &Path) -> Result<()> {
+    /// Check a previously bound spool before opening its directory.
+    pub(crate) async fn check_spool_binding(&self, path: &Path) -> Result<()> {
+        let path = path.to_owned();
+        self.read(move |tx| {
+            let binding: Option<(String, Option<String>)> = tx.query_row(
+                "SELECT path, physical_id FROM sync_spool LEFT JOIN sync_spool_identity USING (id)
+                 WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((saved, physical_id)) = binding {
+                if path.to_str() != Some(saved.as_str()) {
+                    return Err(QueueError::InvalidState);
+                }
+                if let Some(id) = physical_id {
+                    let (device, inode) = owner::named_identity(&path)?;
+                    if id != format!("{device}:{inode}") {
+                        return Err(QueueError::InvalidState);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Bind the database to the admitted spool path and directory identity.
+    pub(crate) async fn bind_spool(&self, path: &Path, (device, inode): (u64, u64)) -> Result<()> {
         let path = path.to_str().ok_or(QueueError::InvalidState)?.to_owned();
+        let physical_id = format!("{device}:{inode}");
         self.write(move |transaction| {
             transaction.execute(
                 "INSERT INTO sync_spool (id, path) VALUES (1, ?1) ON CONFLICT DO NOTHING",
@@ -273,6 +333,18 @@ impl Queue {
                     row.get(0)
                 })?;
             if saved != path {
+                return Err(QueueError::InvalidState);
+            }
+            transaction.execute(
+                "INSERT INTO sync_spool_identity (id, physical_id) VALUES (1, ?1) ON CONFLICT DO NOTHING",
+                [&physical_id],
+            )?;
+            let saved: String = transaction.query_row(
+                "SELECT physical_id FROM sync_spool_identity WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            if saved != physical_id {
                 return Err(QueueError::InvalidState);
             }
             Ok(())
@@ -298,6 +370,11 @@ impl Queue {
         let mut inserted = 0;
         let mut bytes = 0;
         for delivery in deliveries {
+            if delivery.approved_folders.is_empty()
+                || policy::has_policy(transaction, &policy::owner(&delivery))?
+            {
+                return Err(QueueError::InvalidDelivery);
+            }
             let selection = delivery.encode()?;
             bytes += selection.len();
             if bytes > MAX_BATCH_BYTES {
@@ -435,31 +512,33 @@ impl Queue {
 
     /// Select the newest ready delivery across all workspaces. The worker
     /// excludes its current claims and holds one spool owner lock.
-    pub(crate) async fn next(&self, lane: Lane, active: [String; 2]) -> Result<Option<Work>> {
+    pub(crate) async fn next(&self, lane: Lane, active: [String; 3]) -> Result<Option<Work>> {
         self.run(move |connection| {
             let states = match lane {
-                Lane::Export => "'selected'",
-                Lane::Transfer => "'accepted', 'frozen'",
+                Lane::Export => "state = 'selected'",
+                Lane::Transfer => "state IN ('accepted', 'frozen', 'revoked', 'recovery_required', 'cancelled')",
             };
             let query = format!(
-                "SELECT selection, state, export_started, failures
-                 FROM sync_deliveries
-                 WHERE state IN ({states}) AND ready_at_ms <= ?1
-                   AND capture_id NOT IN (?2, ?3) AND spool_released = 0
+                "SELECT selection, state, export_started, failures, evidence
+                 FROM sync_deliveries LEFT JOIN sync_delivery_policy USING (capture_id)
+                 WHERE {states} AND ready_at_ms <= ?1
+                   AND capture_id NOT IN (?2, ?3, ?4) AND spool_released = 0
                  ORDER BY activity_at_ms DESC, source_id, destination_id, issuer, resource, capture_id
                  LIMIT 1"
             );
-            let row: Option<(Vec<u8>, String, bool, u32)> = connection
-                .query_row(&query, params![now_ms(), active[0], active[1]], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            type SelectedRow = (Vec<u8>, String, bool, u32, Option<Vec<u8>>);
+            let row: Option<SelectedRow> = connection
+                .query_row(&query, params![now_ms(), active[0], active[1], active[2]], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
                 })
                 .optional()?;
-            row.map(|(selection, state, export_started, failures)| {
+            row.map(|(selection, state, export_started, failures, evidence)| {
                 Ok(Work {
                     delivery: serde_json::from_slice(&selection).map_err(|_| QueueError::InvalidState)?,
                     state: DeliveryState::parse(&state)?,
                     export_started,
                     failures,
+                    evidence: evidence.map(|bytes| serde_json::from_slice(&bytes).map_err(|_| QueueError::InvalidState)).transpose()?,
                 })
             })
             .transpose()
@@ -468,10 +547,16 @@ impl Queue {
     }
 
     /// Run directly on the export worker between spool publication and reserve.
-    pub(crate) fn mark_reservation_intent(&self, capture_id: &str) -> Result<()> {
+    pub(crate) fn mark_reservation_intent(
+        &self,
+        delivery: &Delivery,
+        reconcile: bool,
+    ) -> Result<()> {
         expect_one(open(&self.path)?.execute(
-            "UPDATE sync_deliveries SET export_started = 1 WHERE capture_id = ?1 AND state = 'selected'",
-            [capture_id],
+            "UPDATE sync_deliveries SET export_started = 1
+             WHERE capture_id = ?1 AND selection = ?2
+               AND ((?3 AND state IN ('revoked', 'recovery_required')) OR (NOT ?3 AND state = 'selected'))",
+            params![delivery.identity.capture_id, delivery.encode()?, reconcile],
         )?)
     }
 
@@ -507,10 +592,12 @@ impl Queue {
         self.run(move |connection| {
             let updated = connection.execute(
                 "UPDATE sync_deliveries
-                 SET state = ?2, receipt = ?3, required_bytes = ?4, confirmed_bytes = ?5,
+                 SET state = CASE WHEN state IN ('revoked', 'recovery_required')
+                                    AND ?2 != 'accepted' THEN state ELSE ?2 END,
+                     receipt = ?3, required_bytes = ?4, confirmed_bytes = ?5,
                      reused_bytes = ?6, ready_at_ms = ?7, attempt_expires_at_ms = ?8,
                      failures = CASE WHEN ?9 THEN min(failures + 1, 20) ELSE 0 END
-                 WHERE capture_id = ?1 AND state IN ('selected', 'frozen')",
+                 WHERE capture_id = ?1 AND state IN ('selected', 'frozen', 'revoked', 'recovery_required')",
                 params![
                     entry.identity.capture_id,
                     state.as_str(),
@@ -545,7 +632,28 @@ impl Queue {
     pub(crate) async fn release(&self, capture_id: &str) -> Result<()> {
         self.update(
             capture_id,
-            "UPDATE sync_deliveries SET spool_released = 1 WHERE capture_id = ?1 AND state = 'accepted'",
+            "UPDATE sync_deliveries SET spool_released = 1
+             WHERE capture_id = ?1 AND state IN ('accepted', 'cancelled')",
+        )
+        .await
+    }
+
+    pub(crate) async fn confirm_cancelled(&self, capture_id: &str) -> Result<()> {
+        self.update(
+            capture_id,
+            "UPDATE sync_deliveries SET state = 'cancelled', ready_at_ms = 0
+             WHERE capture_id = ?1 AND state IN ('revoked', 'recovery_required')",
+        )
+        .await
+    }
+
+    pub(crate) async fn require_recovery(&self, capture_id: &str) -> Result<()> {
+        self.update(
+            capture_id,
+            "UPDATE sync_deliveries
+             SET state = CASE WHEN state = 'revoked' THEN state ELSE 'recovery_required' END,
+                 ready_at_ms = 0
+             WHERE capture_id = ?1 AND state IN ('selected', 'revoked')",
         )
         .await
     }
@@ -607,4 +715,25 @@ fn unix_ms(time: SystemTime) -> i64 {
 
 fn due_at(delay: Duration) -> i64 {
     now_ms().saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Stop before an oversized selection or API message can grow the buffer.
+pub(crate) fn encode_bounded(value: &impl Serialize, maximum: usize) -> Result<Vec<u8>> {
+    struct Buffer(Vec<u8>, usize);
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.1 - self.0.len() {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = Buffer(Vec::new(), maximum);
+    serde_json::to_writer(&mut output, value).map_err(|_| QueueError::InvalidDelivery)?;
+    Ok(output.0)
 }

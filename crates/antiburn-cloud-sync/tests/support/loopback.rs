@@ -34,6 +34,8 @@ pub struct State {
     pub in_flight: usize,
     pub peak_puts: usize,
     pub lose_first_reservation: bool,
+    pub refuse_cancel: bool,
+    pub cancellations: Vec<String>,
     pub limit: Option<u64>,
     requests: BTreeMap<String, Capture>,
 }
@@ -141,7 +143,11 @@ async fn request(stream: &mut TcpStream) -> Option<Request> {
 }
 
 async fn write_response(stream: &mut TcpStream, status: &str, body: &impl Serialize) {
-    let body = serde_json::to_vec(body).unwrap();
+    let body = if status == "204 No Content" {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
     let headers = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
         body.len()
@@ -232,6 +238,25 @@ fn api_request(request: Request, origin: &str, state: &mut State) -> Option<(&'s
         .split_once('/')
         .unwrap_or((capture_target, ""));
     let capture = state.requests.get_mut(id).unwrap();
+    if operation == "cancel" {
+        let body = body();
+        assert_eq!(body["reservation_id"], "synthetic-reservation");
+        match capture.plan.as_ref() {
+            Some(plan) => {
+                assert_eq!(body["plan_id"], plan.plan_id);
+                assert_eq!(body["manifest_sha256"], plan.manifest_sha256);
+            }
+            None => {
+                assert!(body["plan_id"].is_null());
+                assert!(body["manifest_sha256"].is_null());
+            }
+        }
+        state.cancellations.push(id.into());
+        if state.refuse_cancel || capture.finalized {
+            return Some(("409 Conflict", Value::Null));
+        }
+        return Some(("204 No Content", Value::Null));
+    }
     let plan = match operation {
         "manifest" => {
             let body = body();

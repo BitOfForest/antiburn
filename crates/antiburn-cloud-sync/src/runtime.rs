@@ -1,13 +1,19 @@
 //! Newest-first execution of approved deliveries under one private spool lock.
 
-use crate::queue::{Delivery, DeliveryState, Lane, Queue, QueueError, Work};
+use crate::{
+    policy::PolicyError,
+    queue::{Delivery, DeliveryState, DispatchGuard, Lane, Queue, QueueError, QueueOwner, Work},
+};
 use antiburn_cloud_capture::{
     Candidate, CaptureProvider, CaptureSourceKind, CaptureState, ConcurrentSpool,
-    Error as CaptureError, FinalizationReplay, Limits, ProjectSelection, QueueEntry, Spool,
-    SpoolClaim, Transport, TransportError,
+    Error as CaptureError, FinalizationReplay, Limits, ProjectSelection, QueueEntry, SpoolClaim,
+    Transport, TransportError,
 };
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{sync::watch, task::JoinSet};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+};
 
 const TRANSFER_SLOTS: usize = 2;
 const QUEUE_POLL: Duration = Duration::from_secs(2);
@@ -29,7 +35,12 @@ pub trait TransportFactory: Send + Sync + 'static {
     /// Build an adapter from the saved delivery. Do not substitute a current
     /// default workspace or restart the session under another reservation ID.
     /// The adapter must supply the exact replayable reservation request.
-    fn connect(&self, delivery: &Delivery) -> Result<Self::Adapter, TransportError>;
+    /// Check `dispatch` before every request, including after host refresh.
+    fn connect(
+        &self,
+        delivery: &Delivery,
+        dispatch: DispatchGuard,
+    ) -> Result<Self::Adapter, TransportError>;
 
     /// Verify the currently advertised source format and whole-capture limit.
     fn capture_limit(
@@ -44,6 +55,7 @@ pub trait TransportFactory: Send + Sync + 'static {
 #[derive(Debug)]
 pub enum RuntimeError {
     Queue(QueueError),
+    Policy(PolicyError),
     Spool(CaptureError),
     WorkerStopped,
 }
@@ -62,6 +74,12 @@ impl From<QueueError> for RuntimeError {
     }
 }
 
+impl From<PolicyError> for RuntimeError {
+    fn from(error: PolicyError) -> Self {
+        Self::Policy(error)
+    }
+}
+
 /// Own the private spool and run one export plus two distinct saved transfers.
 /// Each lane takes only a ready row and releases it before claiming another.
 pub struct Runtime<T> {
@@ -71,6 +89,7 @@ pub struct Runtime<T> {
 
 struct Worker<T> {
     queue: Queue,
+    owner: Arc<QueueOwner>,
     spool: ConcurrentSpool,
     limits: Limits,
     providers: Providers,
@@ -84,8 +103,13 @@ enum Outcome {
         failed: bool,
     },
     Released,
+    ConfirmCancelled,
+    RecoveryRequired,
     Retry,
 }
+
+type LaneResult = (String, Outcome, u32);
+type LaneJobs = JoinSet<Result<LaneResult, RuntimeError>>;
 
 impl<T: TransportFactory> Runtime<T> {
     /// Take the existing exclusive spool lock before starting the worker. The
@@ -97,18 +121,29 @@ impl<T: TransportFactory> Runtime<T> {
         providers: Providers,
         transport: T,
     ) -> Result<Self, RuntimeError> {
+        let owner_queue = queue.clone();
+        let owner = tokio::task::spawn_blocking(move || owner_queue.acquire_owner())
+            .await
+            .map_err(|_| RuntimeError::WorkerStopped)??;
+        queue.check_spool_binding(&spool_path).await?;
         let open_limits = limits.clone();
         let open_path = spool_path.clone();
-        let spool = tokio::task::spawn_blocking(move || Spool::open(&open_path, open_limits))
-            .await
-            .map_err(|_| RuntimeError::WorkerStopped)?
-            .map_err(RuntimeError::Spool)?;
-        queue.bind_spool(&spool_path).await?;
+        let (spool, physical_id) = tokio::task::spawn_blocking(move || {
+            let spool = ConcurrentSpool::open(&open_path, open_limits)?;
+            let identity = spool.physical_identity()?;
+            Ok((spool, identity))
+        })
+        .await
+        .map_err(|_| RuntimeError::WorkerStopped)?
+        .map_err(RuntimeError::Spool)?;
+        queue.bind_spool(&spool_path, physical_id).await?;
+        queue.recover_observations().await?;
         Ok(Self {
             queue: queue.clone(),
             worker: Arc::new(Worker {
                 queue,
-                spool: ConcurrentSpool::new(spool),
+                owner: Arc::new(owner),
+                spool,
                 limits,
                 providers,
                 transport,
@@ -122,18 +157,26 @@ impl<T: TransportFactory> Runtime<T> {
     pub async fn run(self, mut stop: watch::Receiver<bool>) -> Result<(), RuntimeError> {
         let mut exports = JoinSet::new();
         let mut transfers = JoinSet::new();
+        let mut export_id = None;
         let mut transfer_ids = Vec::with_capacity(TRANSFER_SLOTS);
         while !*stop.borrow() && stop.has_changed().is_ok() {
-            self.fill_lanes(&mut exports, &mut transfers, &mut transfer_ids)
-                .await?;
+            self.queue.reevaluate_saved_page().await?;
+            self.fill_lanes(
+                &mut exports,
+                &mut transfers,
+                &mut export_id,
+                &mut transfer_ids,
+            )
+            .await?;
             tokio::select! {
                 biased;
                 _ = stop.changed() => {}
                 Some(result) = exports.join_next() => {
-                    self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)?).await?;
+                    export_id = None;
+                    self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)??).await?;
                 }
                 Some(result) = transfers.join_next() => {
-                    let result = result.map_err(|_| RuntimeError::WorkerStopped)?;
+                    let result = result.map_err(|_| RuntimeError::WorkerStopped)??;
                     transfer_ids.retain(|id| id != &result.0);
                     self.checkpoint(result).await?;
                 }
@@ -143,7 +186,7 @@ impl<T: TransportFactory> Runtime<T> {
         }
         for lane in [&mut exports, &mut transfers] {
             while let Some(result) = lane.join_next().await {
-                self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)?)
+                self.checkpoint(result.map_err(|_| RuntimeError::WorkerStopped)??)
                     .await?;
             }
         }
@@ -152,26 +195,47 @@ impl<T: TransportFactory> Runtime<T> {
 
     async fn fill_lanes(
         &self,
-        exports: &mut JoinSet<(String, Outcome, u32)>,
-        transfers: &mut JoinSet<(String, Outcome, u32)>,
+        exports: &mut LaneJobs,
+        transfers: &mut LaneJobs,
+        export_id: &mut Option<String>,
         transfer_ids: &mut Vec<String>,
     ) -> Result<(), RuntimeError> {
         if exports.is_empty()
             && let Some(work) = self.queue.next(Lane::Export, Default::default()).await?
         {
-            let worker = self.worker.clone();
-            exports.spawn_blocking(move || worker.step(work));
+            *export_id = Some(work.delivery.identity.capture_id.clone());
+            self.spawn_lane(exports, work)?;
         }
         while transfers.len() < TRANSFER_SLOTS {
-            let active =
-                std::array::from_fn(|index| transfer_ids.get(index).cloned().unwrap_or_default());
+            let active = [
+                transfer_ids.first().cloned().unwrap_or_default(),
+                transfer_ids.get(1).cloned().unwrap_or_default(),
+                export_id.clone().unwrap_or_default(),
+            ];
             let Some(work) = self.queue.next(Lane::Transfer, active).await? else {
                 break;
             };
             transfer_ids.push(work.delivery.identity.capture_id.clone());
-            let worker = self.worker.clone();
-            transfers.spawn_blocking(move || worker.step(work));
+            self.spawn_lane(transfers, work)?;
         }
+        Ok(())
+    }
+
+    /// Keep filesystem checks and protocol checkpoints off the Tokio pool
+    /// used by its streamed file bodies. The caller already owns a lane slot.
+    fn spawn_lane(&self, lane: &mut LaneJobs, work: Work) -> Result<(), RuntimeError> {
+        let worker = self.worker.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (send, receive) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("cloud-sync".into())
+            .spawn(move || {
+                let _enter = handle.enter();
+                let result = worker.step(work);
+                let _ = send.send(result);
+            })
+            .map_err(|_| RuntimeError::WorkerStopped)?;
+        lane.spawn(async move { receive.await.map_err(|_| RuntimeError::WorkerStopped) });
         Ok(())
     }
 
@@ -189,6 +253,8 @@ impl<T: TransportFactory> Runtime<T> {
                 self.queue.save_entry(*entry, delay, failed).await?;
             }
             Outcome::Released => self.queue.release(&id).await?,
+            Outcome::ConfirmCancelled => self.queue.confirm_cancelled(&id).await?,
+            Outcome::RecoveryRequired => self.queue.require_recovery(&id).await?,
             Outcome::Retry => self.queue.defer(&id, retry_delay(failures)).await?,
         }
         Ok(())
@@ -198,9 +264,12 @@ impl<T: TransportFactory> Runtime<T> {
 impl<T: TransportFactory> Worker<T> {
     fn step(&self, work: Work) -> (String, Outcome, u32) {
         let result = match work.state {
-            DeliveryState::Selected => self.capture(&work.delivery, work.export_started),
+            DeliveryState::Selected => {
+                self.capture(&work.delivery, work.export_started, work.evidence.is_some())
+            }
             DeliveryState::Frozen => self.transfer(&work.delivery),
-            DeliveryState::Accepted => self.release(&work.delivery),
+            DeliveryState::Revoked | DeliveryState::RecoveryRequired => self.reconcile(&work),
+            DeliveryState::Accepted | DeliveryState::Cancelled => self.release(&work),
         };
         (
             work.delivery.identity.capture_id,
@@ -211,27 +280,52 @@ impl<T: TransportFactory> Worker<T> {
 
     /// Reuse a complete spool record after a crash between spool and SQLite
     /// writes. An absent spool after possible dispatch cannot authorize capture.
-    fn capture(&self, delivery: &Delivery, export_started: bool) -> Result<Outcome, CaptureError> {
+    fn capture(
+        &self,
+        delivery: &Delivery,
+        export_started: bool,
+        check_activity: bool,
+    ) -> Result<Outcome, CaptureError> {
         let mut claim = self.spool.claim_export(delivery.identity.clone())?;
-        let saved = claim.entry()?;
+        let mut saved = claim.entry()?;
         if let Some(entry) = &saved {
             if entry.state != CaptureState::Preparing {
                 return Ok(saved_outcome(entry.clone(), Duration::ZERO));
             }
-        } else if export_started {
-            return Err(CaptureError::InterruptedCapture);
-        }
-        let mut transport = self.transport.connect(delivery)?;
-        let candidate = match self.prepare(delivery, &mut claim, &mut transport) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                if saved.is_some_and(|entry| entry.can_replay_reservation()) {
-                    self.mark_reservation_intent(delivery)?;
-                    claim.replay_reservation(&mut transport)?;
-                }
-                return Err(error);
+            if !claim.is_empty_preparation(entry)? {
+                return Ok(Outcome::RecoveryRequired);
             }
-        };
+        } else if export_started {
+            return Ok(Outcome::RecoveryRequired);
+        }
+        let guard = self.queue.dispatch_guard(self.owner.clone(), false);
+        guard.check(delivery)?;
+        if let Some(entry) = &saved
+            && !export_started
+        {
+            claim.discard_unsent_preparation(entry)?;
+            saved = None;
+        }
+        let mut transport = self.transport.connect(delivery, guard.clone())?;
+        let candidate =
+            match self.prepare(delivery, &mut claim, &mut transport, check_activity, &guard) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    if saved.is_some_and(|entry| entry.can_replay_reservation()) {
+                        self.mark_reservation_intent(delivery, false)?;
+                        claim.replay_reservation(&mut transport)?;
+                    }
+                    if export_started
+                        && matches!(
+                            error,
+                            CaptureError::SourceChanged | CaptureError::FileGenerationChanged
+                        )
+                    {
+                        return Ok(Outcome::RecoveryRequired);
+                    }
+                    return Err(error);
+                }
+            };
         let expected_generation = delivery
             .source_version
             .starts_with(antiburn_cloud_capture::FILE_GENERATION_PREFIX)
@@ -241,14 +335,18 @@ impl<T: TransportFactory> Worker<T> {
             expected_generation,
             Default::default(),
             &mut transport,
-            || self.mark_reservation_intent(delivery),
+            || self.mark_reservation_intent(delivery, false),
         )?;
         Ok(saved_outcome(entry, Duration::ZERO))
     }
 
-    fn mark_reservation_intent(&self, delivery: &Delivery) -> antiburn_cloud_capture::Result<()> {
+    fn mark_reservation_intent(
+        &self,
+        delivery: &Delivery,
+        reconcile: bool,
+    ) -> antiburn_cloud_capture::Result<()> {
         self.queue
-            .mark_reservation_intent(&delivery.identity.capture_id)
+            .mark_reservation_intent(delivery, reconcile)
             .map_err(|_| CaptureError::Transport(TransportError::Rejected))
     }
 
@@ -257,6 +355,8 @@ impl<T: TransportFactory> Worker<T> {
         delivery: &Delivery,
         claim: &mut SpoolClaim,
         transport: &mut T::Adapter,
+        check_activity: bool,
+        guard: &DispatchGuard,
     ) -> Result<Candidate, CaptureError> {
         self.transport.check_source(delivery)?;
         let provider = self
@@ -279,8 +379,14 @@ impl<T: TransportFactory> Worker<T> {
         }
         let folders = ProjectSelection::new(delivery.approved_folders.clone())?;
         let mut candidate = folders
-            .admit_with_limits(&candidate, &limits)?
+            .admit_for_routing(&candidate, &limits)?
+            .map(|(candidate, _)| candidate)
             .ok_or(CaptureError::SourceChanged)?;
+        if check_activity {
+            guard.check(delivery)?;
+            self.queue
+                .verify_activity(delivery, || candidate.activity_evidence(&limits))?;
+        }
         if candidate.capture_version(&limits)? != delivery.source_version {
             return Err(CaptureError::SourceChanged);
         }
@@ -293,7 +399,9 @@ impl<T: TransportFactory> Worker<T> {
         if saved.state == CaptureState::Accepted {
             return Ok(saved_outcome(saved, Duration::ZERO));
         }
-        let mut transport = self.transport.connect(delivery)?;
+        let guard = self.queue.dispatch_guard(self.owner.clone(), false);
+        guard.check(delivery)?;
+        let mut transport = self.transport.connect(delivery, guard)?;
         let result = match claim.resume_step(&mut transport) {
             Err(CaptureError::Transport(TransportError::Conflict))
                 if saved.state == CaptureState::AwaitingIntegrity =>
@@ -323,12 +431,49 @@ impl<T: TransportFactory> Worker<T> {
         Ok(saved_outcome(step.entry, delay))
     }
 
-    /// The scheduler reaches this lane only after the receipt and byte counts
-    /// commit. A crash after file release and before SQLite update is idempotent.
-    fn release(&self, delivery: &Delivery) -> Result<Outcome, CaptureError> {
-        self.spool
-            .claim_saved(delivery.identity.clone())?
-            .acknowledge_accepted()?;
+    /// Probe only the original request. Keep uncertain bytes until a verified
+    /// receipt or explicit cancellation commits in SQLite.
+    fn reconcile(&self, work: &Work) -> Result<Outcome, CaptureError> {
+        let delivery = &work.delivery;
+        let mut claim = self.spool.claim_saved(delivery.identity.clone())?;
+        let Some(mut entry) = claim.entry()? else {
+            return if work.export_started {
+                Err(CaptureError::InterruptedCapture)
+            } else {
+                Ok(Outcome::ConfirmCancelled)
+            };
+        };
+        if entry.state == CaptureState::Accepted {
+            return Ok(saved_outcome(entry, Duration::ZERO));
+        }
+        if !work.export_started && entry.reservation_id.is_none() {
+            return Ok(Outcome::ConfirmCancelled);
+        }
+        let guard = self.queue.dispatch_guard(self.owner.clone(), true);
+        guard.check(delivery)?;
+        let mut transport = self.transport.connect(delivery, guard)?;
+        if entry.can_replay_reservation() {
+            self.mark_reservation_intent(delivery, true)?;
+            entry = claim.replay_reservation(&mut transport)?;
+        }
+        if entry.upload_plan.is_some() {
+            entry = claim.reconcile_only(&mut transport)?;
+            if entry.state == CaptureState::Accepted {
+                return Ok(saved_outcome(entry, Duration::ZERO));
+            }
+        }
+        transport.cancel_saved_with_spool_check(&entry, &|| claim.check_owner())?;
+        Ok(Outcome::ConfirmCancelled)
+    }
+
+    /// Run only after a verified receipt or cancellation commits in SQLite.
+    fn release(&self, work: &Work) -> Result<Outcome, CaptureError> {
+        let mut claim = self.spool.claim_saved(work.delivery.identity.clone())?;
+        if work.state == DeliveryState::Accepted {
+            claim.acknowledge_accepted()?;
+        } else {
+            claim.acknowledge_cancelled()?;
+        }
         Ok(Outcome::Released)
     }
 }
